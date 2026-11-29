@@ -34,6 +34,12 @@ def test_propagate_iteration():
             "configs": ["c1.xyz"],
             "iteration": 2,
             "unknown_configs": ["stale_unknown.xyz"],
+            "converged": True,
+            "convergence_report": {"converged": True},
+            "uq_file": "pot_v2_llpr.pt",
+            "element_metrics": {
+                1: {"n_atoms": 10, "mae": 0.02, "p90": 0.04, "max_err": 0.06}
+            },
         },
     }
 
@@ -41,6 +47,10 @@ def test_propagate_iteration():
     assert es["iteration"] == 3
     assert es["configs"] == ["c1.xyz"]
     assert "unknown_configs" not in es
+    assert "converged" not in es
+    assert "convergence_report" not in es
+    assert es["uq_file"] == "pot_v2_llpr.pt"
+    assert 1 in es["element_metrics"]
     # Verify deep copy was made
     assert es is not state["ensemble_state"]
 
@@ -423,3 +433,144 @@ def test_multi_iteration_active_learning_dry_run_with_emt(tmp_path):
             assert len(read(test_path, ":")) == 3
     finally:
         os.chdir(cwd)
+
+
+@patch("mlipflow.graphflow.activelearner.execute_opt_neb_combination_block")
+@patch("mlipflow.graphflow.activelearner.execute_dft_single_point_block")
+@patch("mlipflow.graphflow.activelearner.execute_mlip_training_block")
+def test_run_active_learning_loop_convergence_gate_and_zero_selection_shortcut(
+    mock_train, mock_dft, mock_gen, tmp_path, caplog
+):
+    """Verify ActiveLearningFlow convergence gate lifts results without double-logging and evaluates on zero selection."""
+    # Case 1: Normal iteration where execute_mlip_training_block already ran check_convergence -> no duplicate evaluation
+    passing_metrics = {
+        6: {"n_atoms": 40, "mae": 0.04, "p90": 0.08, "max_err": 0.12},
+        29: {"n_atoms": 120, "mae": 0.02, "p90": 0.04, "max_err": 0.07},
+    }
+    precomputed_report = {
+        "converged": True,
+        "rows": [],
+        "failing_elements": [],
+        "reason": "All elements passed convergence thresholds.",
+        "require_zero_candidates": False,
+        "selected_count": 2,
+    }
+    mock_gen_invoke = MagicMock()
+    mock_gen_invoke.invoke.return_value = {
+        "configs": ["gen.xyz"],
+        "selected_count": 2,
+        "mlip_strategy": DummyStrategy(),
+    }
+    mock_gen.return_value = mock_gen_invoke
+
+    mock_dft_invoke = MagicMock()
+    mock_dft_invoke.invoke.return_value = {
+        "configs": ["dft_train.xyz"],
+        "outfile": ["dft_test.xyz"],
+        "selected_count": 2,
+        "mlip_strategy": DummyStrategy(),
+    }
+    mock_dft.return_value = mock_dft_invoke
+
+    mock_train_invoke = MagicMock()
+    mock_train_invoke.invoke.return_value = {
+        "configs": ["dft_train.xyz"],
+        "model_file": "pot_v1.model",
+        "element_metrics": passing_metrics,
+        "converged": True,
+        "convergence_report": precomputed_report,
+        "mlip_strategy": DummyStrategy(),
+    }
+    mock_train.return_value = mock_train_invoke
+
+    with patch("mlipflow.graphflow.activelearner.run_convergence_check") as spy_conv:
+        res_normal = run_active_learning_loop(
+            initial_state={
+                "reaction_data": [],
+                "training_data": ["t0.xyz"],
+                "test_data": ["val0.xyz"],
+                "iteration": 1,
+                "model_name": "pot",
+                "ensemble_state": {
+                    "configs": ["seed.xyz"],
+                    "mlip_strategy": DummyStrategy(),
+                },
+            },
+            storage_db_path="memory",
+        )
+    spy_conv.assert_not_called()
+    assert res_normal["converged"] is True
+    assert res_normal["element_metrics"] == passing_metrics
+
+    # Case 2: Zero-selection shortcut with passing latest element_metrics -> genuine convergence (converged=True)
+    empty_sel = tmp_path / "empty_sel.xyz"
+    empty_sel.write_text("", encoding="utf-8")
+    mock_dft.reset_mock()
+    mock_train.reset_mock()
+    mock_gen_invoke.invoke.side_effect = lambda es: {
+        **es,
+        "configs": [str(empty_sel)],
+        "selected_count": 0,
+    }
+    res_zero_pass = run_active_learning_loop(
+        initial_state={
+            "reaction_data": [],
+            "training_data": ["t0.xyz"],
+            "test_data": ["val0.xyz"],
+            "iteration": 2,
+            "model_name": "pot",
+            "ensemble_state": {
+                "configs": ["seed.xyz"],
+                "iteration": 1,
+                "mlip_strategy": DummyStrategy(),
+                "element_metrics": passing_metrics,
+                "calculation_kwargs": {
+                    "convergence": {
+                        "max_element_mae": 0.06,
+                        "max_element_p90": 0.10,
+                        "require_zero_candidates": True,
+                    }
+                },
+            },
+        },
+        storage_db_path="memory",
+    )
+    mock_dft.assert_not_called()
+    mock_train.assert_not_called()
+    assert res_zero_pass["converged"] is True
+    assert res_zero_pass["element_metrics"] == passing_metrics
+
+    # Case 3: Zero-selection shortcut with failing element (O above limit) -> candidate starvation (converged=False)
+    failing_metrics = {
+        8: {"n_atoms": 20, "mae": 0.18, "p90": 0.30, "max_err": 0.45},
+        29: {"n_atoms": 120, "mae": 0.02, "p90": 0.04, "max_err": 0.07},
+    }
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        res_zero_starved = run_active_learning_loop(
+            initial_state={
+                "reaction_data": [],
+                "training_data": ["t0.xyz"],
+                "test_data": ["val0.xyz"],
+                "iteration": 2,
+                "model_name": "pot",
+                "ensemble_state": {
+                    "configs": ["seed.xyz"],
+                    "iteration": 1,
+                    "mlip_strategy": DummyStrategy(),
+                    "element_metrics": failing_metrics,
+                    "calculation_kwargs": {
+                        "convergence": {
+                            "max_element_mae": 0.06,
+                            "max_element_p90": 0.10,
+                        }
+                    },
+                },
+            },
+            storage_db_path="memory",
+        )
+    assert res_zero_starved["converged"] is False
+    assert res_zero_starved["ensemble_state"]["convergence_report"][
+        "failing_elements"
+    ] == ["O"]
+    assert "NOT CONVERGED" in "\n".join(r.message for r in caplog.records)

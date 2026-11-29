@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+from ase.data import atomic_numbers, chemical_symbols
 from ase.io import write
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet, OutputSpec
@@ -214,9 +215,63 @@ def split_configset(
             write(f"{suffix}_{out_file}", atoms)
 
 
+def _resolve_atomic_number(key: int | str) -> int:
+    """Resolve an atomic number or chemical symbol key to an integer ``Z``."""
+    if isinstance(key, bool):
+        raise ValueError(f"Unknown element key {key!r}: booleans are not valid.")
+    if isinstance(key, (int, np.integer)):
+        z = int(key)
+        if z <= 0:
+            raise ValueError(f"Unknown element atomic number {key!r}; must be > 0.")
+        return z
+    if isinstance(key, str):
+        stripped = key.strip()
+        if stripped in atomic_numbers and atomic_numbers[stripped] > 0:
+            return int(atomic_numbers[stripped])
+        if stripped.isdigit():
+            z = int(stripped)
+            if z > 0:
+                return z
+    raise ValueError(
+        f"Unknown element key {key!r}; expected positive atomic number or chemical symbol."
+    )
+
+
+def _symbol_for_z(z: int) -> str:
+    """Return chemical symbol for atomic number ``z``, with safe fallback."""
+    if 0 < z < len(chemical_symbols):
+        return chemical_symbols[z]
+    return f"Z{z}"
+
+
+def _normalize_element_thresholds(
+    spec: float | dict[int | str, float] | None, metric_name: str
+) -> float | dict[int, float] | None:
+    """Normalize a scalar or per-element threshold specification to finite float(s)."""
+    if spec is None:
+        return None
+    if isinstance(spec, dict):
+        normalized: dict[int, float] = {}
+        for raw_k, raw_v in spec.items():
+            z = _resolve_atomic_number(raw_k)
+            val = float(raw_v)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(
+                    f"Threshold for {metric_name!r} element {raw_k!r} must be finite and >= 0, got {raw_v!r}."
+                )
+            normalized[z] = val
+        return normalized
+    val = float(spec)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"Threshold for {metric_name!r} must be finite and >= 0, got {spec!r}."
+        )
+    return val
+
+
 def _element_exceeds_target(
     element_metrics: dict[int, dict[str, Any]] | None,
-    target: float | dict[int, float],
+    target: float | dict[int | str, float],
     metric: str = "p90",
 ) -> bool:
     """Return True if at least one element in ``element_metrics`` exceeds ``target``."""
@@ -227,22 +282,265 @@ def _element_exceeds_target(
     if not element_metrics:
         return False
 
-    for z, stats in element_metrics.items():
+    norm_target = _normalize_element_thresholds(target, metric)
+    assert norm_target is not None
+
+    for raw_z, stats in element_metrics.items():
         if not isinstance(stats, dict):
             continue
         val = stats.get(metric)
         if val is None or not math.isfinite(float(val)):
             continue
-        if isinstance(target, dict):
-            t_z = target.get(z, target.get(int(z)))
+        if isinstance(norm_target, dict):
+            z = _resolve_atomic_number(raw_z)
+            t_z = norm_target.get(z)
             if t_z is None:
                 continue
             threshold = float(t_z)
         else:
-            threshold = float(target)
+            threshold = float(norm_target)
         if float(val) > threshold:
             return True
     return False
+
+
+def evaluate_element_convergence(
+    element_metrics: dict[int, dict[str, Any]] | None,
+    max_element_mae: float | dict[int | str, float] | None = None,
+    max_element_p90: float | dict[int | str, float] | None = None,
+    max_element_max_err: float | dict[int | str, float] | None = None,
+    require_zero_candidates: bool = False,
+    selected_count: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Evaluate per-element force errors against physics-based stopping criteria.
+
+    Enforces non-vacuous convergence: returns ``converged=False`` if
+    ``element_metrics`` is empty/missing, if no error threshold is configured,
+    if any explicitly targeted element is absent from ``element_metrics``, if
+    any evaluated metric is missing or non-finite, or if
+    ``require_zero_candidates=True`` and ``selected_count != 0``.
+
+    Parameters
+    ----------
+    element_metrics : dict of int to dict or None
+        Per-element force error metrics produced by ``PerElementLLPR.calibrate()``
+        and stored in ``EnsembleState["element_metrics"]``.
+    max_element_mae : float or dict[int | str, float] or None, optional
+        Maximum allowed per-element force MAE in eV/A (scalar or per-element mapping
+        keyed by atomic number or chemical symbol).
+    max_element_p90 : float or dict[int | str, float] or None, optional
+        Maximum allowed per-element force 90th-percentile error in eV/A.
+    max_element_max_err : float or dict[int | str, float] or None, optional
+        Maximum allowed per-element worst force error in eV/A.
+    require_zero_candidates : bool, default=False
+        If True, also require ``selected_count == 0`` for convergence.
+    selected_count : int or None, optional
+        Number of structures selected in the current active-learning iteration.
+
+    Returns
+    -------
+    converged : bool
+        True if and only if all non-vacuous element and candidate gates pass.
+    report : dict of str to Any
+        Structured convergence report with ``converged``, ``rows``,
+        ``failing_elements``, ``reason``, ``require_zero_candidates``, and
+        ``selected_count``.
+    """
+    metric_limits: dict[str, float | dict[int, float]] = {}
+    for metric_name, raw_spec in (
+        ("mae", max_element_mae),
+        ("p90", max_element_p90),
+        ("max_err", max_element_max_err),
+    ):
+        norm = _normalize_element_thresholds(raw_spec, metric_name)
+        if norm is not None:
+            metric_limits[metric_name] = norm
+
+    if not element_metrics:
+        report: dict[str, Any] = {
+            "converged": False,
+            "rows": [],
+            "failing_elements": [],
+            "reason": "element_metrics is missing or empty.",
+            "require_zero_candidates": bool(require_zero_candidates),
+            "selected_count": selected_count,
+        }
+        return False, report
+
+    normalized_metrics: dict[int, dict[str, Any]] = {}
+    for raw_z, stats in element_metrics.items():
+        if isinstance(stats, dict):
+            normalized_metrics[_resolve_atomic_number(raw_z)] = stats
+
+    if not normalized_metrics:
+        report = {
+            "converged": False,
+            "rows": [],
+            "failing_elements": [],
+            "reason": "element_metrics contains no valid element entries.",
+            "require_zero_candidates": bool(require_zero_candidates),
+            "selected_count": selected_count,
+        }
+        return False, report
+
+    explicit_targets: set[int] = set()
+    for limit_spec in metric_limits.values():
+        if isinstance(limit_spec, dict):
+            explicit_targets.update(limit_spec.keys())
+
+    all_z = sorted(set(normalized_metrics.keys()) | explicit_targets)
+    rows: list[dict[str, Any]] = []
+    failing_elements: list[str] = []
+    evaluated_any_check = False
+
+    for z in all_z:
+        symbol = _symbol_for_z(z)
+        stats = normalized_metrics.get(z)
+        failures: list[str] = []
+
+        if stats is None:
+            evaluated_any_check = True
+            failures.append("missing from element_metrics")
+            row = {
+                "z": z,
+                "symbol": symbol,
+                "n_atoms": 0,
+                "mae": None,
+                "p90": None,
+                "max_err": None,
+                "passed": False,
+                "failures": failures,
+            }
+            rows.append(row)
+            failing_elements.append(symbol)
+            continue
+
+        for metric_name, limit_spec in metric_limits.items():
+            thr = (
+                limit_spec.get(z) if isinstance(limit_spec, dict) else float(limit_spec)
+            )
+            if thr is None:
+                continue
+            evaluated_any_check = True
+            raw_val = stats.get(metric_name)
+            if raw_val is None or not math.isfinite(float(raw_val)):
+                failures.append(
+                    f"{metric_name}=missing/non-finite (limit <= {thr:.4f})"
+                )
+            else:
+                val_f = float(raw_val)
+                if val_f > thr:
+                    failures.append(f"{metric_name}={val_f:.4f} > {thr:.4f}")
+
+        passed = len(failures) == 0 and bool(metric_limits)
+        if failures:
+            failing_elements.append(symbol)
+
+        rows.append(
+            {
+                "z": z,
+                "symbol": symbol,
+                "n_atoms": int(stats.get("n_atoms", 0)),
+                "mae": stats.get("mae"),
+                "p90": stats.get("p90"),
+                "max_err": stats.get("max_err"),
+                "passed": passed,
+                "failures": failures,
+            }
+        )
+
+    reasons: list[str] = []
+    if not metric_limits or not evaluated_any_check:
+        reasons.append("No convergence error thresholds configured.")
+    if failing_elements:
+        reasons.append(f"Failing elements: {', '.join(failing_elements)}.")
+
+    candidate_gate_failed = bool(require_zero_candidates and selected_count != 0)
+    if candidate_gate_failed:
+        reasons.append(
+            f"require_zero_candidates=True but selected_count={selected_count}."
+        )
+
+    converged = bool(
+        metric_limits
+        and evaluated_any_check
+        and not failing_elements
+        and not candidate_gate_failed
+    )
+    reason = (
+        "All elements passed convergence thresholds."
+        if converged
+        else " ".join(reasons)
+    )
+
+    report = {
+        "converged": converged,
+        "rows": rows,
+        "failing_elements": failing_elements,
+        "reason": reason,
+        "require_zero_candidates": bool(require_zero_candidates),
+        "selected_count": selected_count,
+    }
+    return converged, report
+
+
+def log_convergence_table(report: dict[str, Any], iteration: int | None = None) -> str:
+    """Format and log a per-element convergence summary table via ``logger.info``.
+
+    Parameters
+    ----------
+    report : dict of str to Any
+        Report dictionary returned by :func:`evaluate_element_convergence`.
+    iteration : int or None, optional
+        Active-learning iteration index displayed in the table header.
+
+    Returns
+    -------
+    str
+        Formatted multiline convergence table string.
+    """
+    iter_tag = f" (iteration {iteration})" if iteration is not None else ""
+    status_tag = "CONVERGED" if report.get("converged") else "NOT CONVERGED"
+
+    def _fmt_metric(val: Any) -> str:
+        if val is None:
+            return "     n/a"
+        val_f = float(val)
+        if not math.isfinite(val_f):
+            return f"{val_f:>8}"
+        return f"{val_f:8.4f}"
+
+    lines = [
+        f"Element-wise convergence check{iter_tag}: {status_tag}",
+        "   Z | Sym |      N |      MAE |      p90 |   MaxErr | Status",
+        "-----+-----+--------+----------+----------+----------+-------",
+    ]
+    rows = report.get("rows", [])
+    if rows:
+        for row in rows:
+            row_status = "PASS" if row.get("passed") else "FAIL"
+            lines.append(
+                f" {int(row['z']):3d} | {row['symbol']!s:>3s} | "
+                f"{int(row.get('n_atoms', 0)):6d} | "
+                f"{_fmt_metric(row.get('mae'))} | "
+                f"{_fmt_metric(row.get('p90'))} | "
+                f"{_fmt_metric(row.get('max_err'))} | {row_status}"
+            )
+    else:
+        lines.append("  (no per-element metrics available)")
+
+    if not report.get("converged"):
+        lines.append(f"Reason: {report.get('reason', 'Not converged.')}")
+        lines.extend(
+            f"  FAIL {row['symbol']} (Z={row['z']}): {'; '.join(row['failures'])}"
+            for row in rows
+            if row.get("failures")
+        )
+
+    table = "\n".join(lines)
+    for line in lines:
+        logger.info("%s", line)
+    return table
 
 
 def _load_pool_configs(

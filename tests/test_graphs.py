@@ -458,7 +458,8 @@ def test_execute_mlip_training_block_post_fit_calibration(tmp_path, caplog):
                     "atom_indices": atom_slice,
                     "exclude_fixed": False,
                     "tune_lambdas": (1e-4,),
-                }
+                },
+                "convergence": {"max_element_mae": 0.50, "max_element_p90": 0.80},
             },
         )
 
@@ -495,13 +496,21 @@ def test_execute_mlip_training_block_post_fit_calibration(tmp_path, caplog):
             assert stats["max_err"] >= stats["p90"]
             assert "spearman" in stats
 
-        # Verify per-element metrics were logged
+        # Convergence gate passed under loose thresholds and logged full element table
+        assert result["converged"] is True
+        assert result["convergence_report"]["failing_elements"] == []
+
+        # Verify per-element metrics and convergence table were logged
         log_text = "\n".join(rec.message for rec in caplog.records)
         assert "MAE" in log_text
         assert "p90" in log_text
         assert "MaxErr" in log_text
+        assert "CONVERGED" in log_text
+        for sym in ("H", "C", "O", "Cu"):
+            assert sym in log_text
 
         # Verify dispersion=True wraps MACECalculator + TorchDFTD3Calculator in SumCalculator
+        # AND tightening a single element ("C") flips converged -> False and logs failing species
         captured_force_calcs = []
         orig_calibrate = PerElementLLPR.calibrate
 
@@ -522,27 +531,37 @@ def test_execute_mlip_training_block_post_fit_calibration(tmp_path, caplog):
                     "atom_indices": atom_slice,
                     "exclude_fixed": False,
                     "tune_lambdas": (1e-4,),
-                }
+                },
+                "convergence": {
+                    "max_element_mae": {"H": 0.50, "C": 1e-6, "O": 0.50, "Cu": 0.50}
+                },
             },
         )
+        caplog.clear()
         with (
             patch.object(
                 mlip_strategy, "fit_new_model", side_effect=_fake_fit_new_model
             ),
             patch.object(PerElementLLPR, "calibrate", new=_spy_calibrate),
+            caplog.at_level("INFO"),
         ):
-            execute_mlip_training_block().invoke(state_disp)
+            result_fail = execute_mlip_training_block().invoke(state_disp)
 
         assert len(captured_force_calcs) == 1
         assert isinstance(captured_force_calcs[0], SumCalculator)
         assert len(captured_force_calcs[0].mixer.calcs) == 2
         assert result["model_file"] == mlip_strategy.model_file
+        assert result_fail["converged"] is False
+        assert result_fail["convergence_report"]["failing_elements"] == ["C"]
+        fail_log = "\n".join(rec.message for rec in caplog.records)
+        assert "NOT CONVERGED" in fail_log
+        assert "FAIL" in fail_log
     finally:
         os.chdir(cwd)
 
 
 def test_execute_mlip_training_block_skips_calibration_on_missing_model(tmp_path):
-    """Verify calibration skips gracefully when run_mace_fit fails to produce model_file."""
+    """Verify calibration and convergence check skip gracefully when run_mace_fit fails to produce model_file."""
     mlip_strategy = MACEModel(mlip_name="pot_v0", run_mode="local")
     mlip_strategy.fit_new_model = MagicMock()  # writes nothing to disk
 
@@ -559,6 +578,7 @@ def test_execute_mlip_training_block_skips_calibration_on_missing_model(tmp_path
         result = execute_mlip_training_block().invoke(state)
         assert "model_file" not in result
         assert "uq_file" not in result
+        assert "converged" not in result
         assert route_mlip_training({"ensemble_state": result}) == "loop"
     finally:
         os.chdir(cwd)

@@ -30,7 +30,12 @@ from mlipflow.data.processing import (
     clean_configset_data,
     update_configset_tag,
 )
-from mlipflow.data.selection import select_by_uncertainty, split_configset
+from mlipflow.data.selection import (
+    evaluate_element_convergence,
+    log_convergence_table,
+    select_by_uncertainty,
+    split_configset,
+)
 from mlipflow.data.selector import ConfigurationSelector
 from mlipflow.strategies.structure_generators import (
     MDGen,
@@ -120,11 +125,19 @@ class EnsembleState(TypedDict):
                 - 'element_error_metric': metric key ('mae', 'p90', 'max_err') (default: 'p90')
                 - 'use_inline_uq': use pre-populated MACE_max_uq for pre-filtering
                   (default: True in workflow node; False in standalone select_by_uncertainty)
+            - 'convergence': kwargs for element-wise convergence stopping gate
+                - 'max_element_mae': float or dict[int | str, float] max MAE in eV/A (default: None)
+                - 'max_element_p90': float or dict[int | str, float] max p90 error in eV/A (default: None)
+                - 'max_element_max_err': float or dict[int | str, float] max worst error in eV/A (default: None)
+                - 'require_zero_candidates': require selected_count == 0 (default: False)
             - 'neb_analysis': kwargs for NEB trajectory analysis
                 - 'prefixes': method prefixes for energy/force keys (default: ("MACE", "DFT"))
                 - 'n_frames': frames per NEB pathway (default: None -> single pathway)
                 - 'dpi': figure resolution (default: 150)
                 - 'fmt': output format, e.g. "png", "pdf", "svg" (default: "png")
+                - 'show_uq': overlay per-image LLPR uncertainty when present (default: True)
+                - 'force_tol_eVA': optional horizontal tolerance line on MEP UQ panel
+                  (falls back to uncertainty_selection.force_tol_eVA)
     """
 
     configs: list[str]
@@ -144,6 +157,8 @@ class EnsembleState(TypedDict):
     uq_file: NotRequired[str]
     element_metrics: NotRequired[dict[int, dict[str, Any]]]
     selected_count: NotRequired[int]
+    converged: NotRequired[bool]
+    convergence_report: NotRequired[dict[str, Any]]
 
 
 @dataclass
@@ -250,11 +265,24 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
     calc_kwargs = state.get("calculation_kwargs", {})
     calc_kwargs["mlip_gen"] = calc_kwargs.get("neb__mlip_gen", {})
     sampling_kwargs = calc_kwargs.get("initial_sampling", {})
+    sel_kwargs = calc_kwargs.get("uncertainty_selection", {})
     neb_md_params = sampling_kwargs.get("neb__structure_gen_params", {})
     uncertainty_thrs = calc_kwargs.get("fps_selection", {}).get("uncertainty_thrs", 12)
 
+    uq_threshold = sampling_kwargs.get(
+        "uq_threshold",
+        sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold", None)),
+    )
+    uq_key = sampling_kwargs.get(
+        "uq_key", sel_kwargs.get("uq_key", calc_kwargs.get("uq_key", "MACE_max_uq_p90"))
+    )
+
     new_strategy = MDGen(
-        uncertainty_thrs=uncertainty_thrs, n_failed_steps=10, params=neb_md_params
+        uncertainty_thrs=uncertainty_thrs,
+        n_failed_steps=10,
+        params=neb_md_params,
+        uq_threshold=uq_threshold,
+        uq_key=uq_key,
     )
 
     return {
@@ -808,6 +836,60 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
         "element_metrics": element_metrics,
         "step_counter": step_counter + 1,
     }
+
+
+def run_convergence_check(
+    state: EnsembleState, *, require_model_file: bool = True
+) -> EnsembleState:
+    """Evaluate per-element test force accuracy against convergence stopping criteria.
+
+    Reads ``state["element_metrics"]``, ``state["selected_count"]``, and
+    ``calculation_kwargs["convergence"]``, logs a formatted per-element
+    convergence table, and writes ``converged`` and ``convergence_report`` into
+    ``EnsembleState``.
+
+    When ``require_model_file=True`` (default inside ``execute_mlip_training_block``),
+    skips gracefully without raising if ``model_file`` was not produced on disk,
+    preserving ``route_mlip_training`` retry behavior.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+    require_model_file : bool, default=True
+        If True, skip evaluation when ``state["model_file"]`` is missing or empty.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state containing ``converged`` and ``convergence_report``
+        (or unchanged state if skipped due to missing ``model_file``).
+    """
+    if require_model_file:
+        model_file = state.get("model_file")
+        if (
+            not model_file
+            or not Path(model_file).exists()
+            or Path(model_file).stat().st_size == 0
+        ):
+            logger.warning(
+                "Valid model_file not found (%r); skipping convergence check.",
+                model_file,
+            )
+            return {**state}
+
+    conv_kwargs = state.get("calculation_kwargs", {}).get("convergence", {})
+    converged, report = evaluate_element_convergence(
+        element_metrics=state.get("element_metrics"),
+        max_element_mae=conv_kwargs.get("max_element_mae"),
+        max_element_p90=conv_kwargs.get("max_element_p90"),
+        max_element_max_err=conv_kwargs.get("max_element_max_err"),
+        require_zero_candidates=conv_kwargs.get("require_zero_candidates", False),
+        selected_count=state.get("selected_count"),
+    )
+    log_convergence_table(report, iteration=state.get("iteration"))
+
+    return {**state, "converged": converged, "convergence_report": report}
 
 
 def _run_structure_generation_logic(
@@ -1517,11 +1599,17 @@ def analyse_neb_pathways(state: EnsembleState) -> EnsembleState:
         raise ValueError("No configurations provided in state.")
 
     # Read kwargs and state parameters
-    analysis_kwargs = state.get("calculation_kwargs", {}).get("neb_analysis", {})
+    calc_kwargs = state.get("calculation_kwargs", {})
+    analysis_kwargs = calc_kwargs.get("neb_analysis", {})
     prefixes = analysis_kwargs.get("prefixes", ("MACE", "DFT"))
     n_frames = analysis_kwargs.get("n_frames", None)
     dpi = analysis_kwargs.get("dpi", 150)
     fmt = analysis_kwargs.get("fmt", "png")
+    show_uq = analysis_kwargs.get("show_uq", True)
+    force_tol_eVA = analysis_kwargs.get(
+        "force_tol_eVA",
+        calc_kwargs.get("uncertainty_selection", {}).get("force_tol_eVA"),
+    )
 
     current_iter = state.get("iteration", 0)
     step_counter = state.get("step_counter", 1)
@@ -1539,7 +1627,12 @@ def analyse_neb_pathways(state: EnsembleState) -> EnsembleState:
 
             analyzer = NEBAnalysis.from_file(config_file, n_frames=n_frames)
             saved_dict = analyzer.save_plots(
-                output_dir=file_out_dir, prefixes=prefixes, dpi=dpi, fmt=fmt
+                output_dir=file_out_dir,
+                prefixes=prefixes,
+                dpi=dpi,
+                fmt=fmt,
+                show_uq=show_uq,
+                force_tol_eVA=force_tol_eVA,
             )
             fig_count += sum(len(lst) for lst in saved_dict.values())
         except Exception as exc:

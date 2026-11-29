@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -16,7 +16,7 @@ from mlipflow.graphflow.graphs import (
     execute_mlip_training_block,
     execute_opt_neb_combination_block,
 )
-from mlipflow.graphflow.nodes import EnsembleState  # noqa: TC001
+from mlipflow.graphflow.nodes import EnsembleState, run_convergence_check
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,10 @@ class ActiveLearningFlow(TypedDict):
         Current active-learning iteration index.
     model_name : str or None
         Base name of the MLIP model being trained.
+    converged : bool, optional
+        Whether the active-learning stopping criterion was satisfied.
+    element_metrics : dict[int, dict[str, Any]], optional
+        Latest calibrated per-element force error metrics on the held-out test set.
     ensemble_state : EnsembleState
         Nested state dictionary passed to subgraph invocations.
     """
@@ -45,6 +49,8 @@ class ActiveLearningFlow(TypedDict):
     test_data: NotRequired[list[str]]
     iteration: int
     model_name: str | None
+    converged: NotRequired[bool]
+    element_metrics: NotRequired[dict[int, dict[str, Any]]]
     ensemble_state: EnsembleState
 
 
@@ -66,6 +72,8 @@ def _propagate_iteration(state: ActiveLearningFlow) -> EnsembleState:
         es.pop("model_file", None)
         es.pop("unknown_configs", None)
         es.pop("selected_count", None)
+        es.pop("converged", None)
+        es.pop("convergence_report", None)
     es["iteration"] = current_iter
     return es
 
@@ -81,7 +89,7 @@ def generate_new_structures(state: ActiveLearningFlow) -> ActiveLearningFlow:
 
 
 def route_after_generation(state: ActiveLearningFlow) -> str:
-    """Short-circuit straight to finalisation when zero structures were selected."""
+    """Short-circuit straight to convergence check when zero structures were selected."""
     es = state.get("ensemble_state", {})
     if es.get("selected_count") == 0:
         logger.info(
@@ -145,12 +153,17 @@ def train_new_mlip_model(state: ActiveLearningFlow) -> ActiveLearningFlow:
         "last_test_configs": list(new_test_data),
     }
 
-    return {
+    updated: dict[str, Any] = {
         **state,
         "training_data": new_training_data,
         "test_data": new_test_data,
         "ensemble_state": subgraph_out,
     }
+    if "element_metrics" in subgraph_out:
+        updated["element_metrics"] = subgraph_out["element_metrics"]
+    if "converged" in subgraph_out:
+        updated["converged"] = subgraph_out["converged"]
+    return updated
 
 
 def check_mlip_training_completion(state: ActiveLearningFlow) -> ActiveLearningFlow:
@@ -164,6 +177,28 @@ def route_mlip_training(state: ActiveLearningFlow):
     if state.get("model_file") or state.get("ensemble_state", {}).get("model_file"):
         return "DONE"
     return "loop"
+
+
+def check_convergence(state: ActiveLearningFlow) -> ActiveLearningFlow:
+    """Evaluate or lift per-element convergence status before loop finalisation."""
+    es = state["ensemble_state"]
+    if "convergence_report" in es:
+        updated: dict[str, Any] = {**state}
+        if "converged" in es:
+            updated["converged"] = es["converged"]
+        if "element_metrics" in es:
+            updated["element_metrics"] = es["element_metrics"]
+        return updated
+
+    updated_es = run_convergence_check(es, require_model_file=False)
+    updated = {
+        **state,
+        "ensemble_state": updated_es,
+        "converged": updated_es["converged"],
+    }
+    if "element_metrics" in updated_es:
+        updated["element_metrics"] = updated_es["element_metrics"]
+    return updated
 
 
 def finalising_learning_loop(state: ActiveLearningFlow) -> ActiveLearningFlow:
@@ -194,19 +229,23 @@ def run_active_learning_loop(
     graph.add_node("run_dft", calculate_dft_level)
     graph.add_node("train_model", train_new_mlip_model)
     graph.add_node("check_training", check_mlip_training_completion)
+    graph.add_node("check_convergence", check_convergence)
     graph.add_node("finalise", finalising_learning_loop)
 
     graph.add_edge(START, "gen_new")
     graph.add_conditional_edges(
-        "gen_new", route_after_generation, {"run_dft": "run_dft", "DONE": "finalise"}
+        "gen_new",
+        route_after_generation,
+        {"run_dft": "run_dft", "DONE": "check_convergence"},
     )
     graph.add_edge("run_dft", "train_model")
     graph.add_edge("train_model", "check_training")
     graph.add_conditional_edges(
         "check_training",
         route_mlip_training,
-        {"DONE": "finalise", "loop": "train_model"},
+        {"DONE": "check_convergence", "loop": "train_model"},
     )
+    graph.add_edge("check_convergence", "finalise")
     graph.add_edge("finalise", END)
 
     # Establish durable local persistence with timeout for concurrent access

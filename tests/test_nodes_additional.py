@@ -12,7 +12,9 @@ from ase.io import read, write
 
 from mlipflow.graphflow.nodes import (
     EnsembleState,
+    analyse_neb_pathways,
     merge_configs,
+    run_convergence_check,
     run_dft_sp,
     run_dft_sp_chunked,
     run_generate_neb_pairs,
@@ -22,6 +24,7 @@ from mlipflow.graphflow.nodes import (
     run_rattle_perturbation,
     run_topology_relabel,
     switch_to_neb_generation,
+    switch_to_pathmd_generation,
 )
 from mlipflow.strategies.mlip import MACEModel
 from mlipflow.strategies.structure_generators import MDGen, NEBGen, OPTGen
@@ -545,5 +548,138 @@ def test_structure_generation_compute_uq_defaults(tmp_path):
                 assert captured_kw["uq_file"] == "pot_v0_llpr.pt"
                 assert captured_kw["atom_indices"] == slice(48, None)
                 assert captured_kw["exclude_fixed"] is False
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_convergence_check_skips_missing_model_and_evaluates_metrics(
+    tmp_path, caplog
+):
+    """Verify run_convergence_check skips on missing model_file (retry-safe) and evaluates metrics otherwise."""
+    metrics = {
+        6: {"n_atoms": 40, "mae": 0.05, "p90": 0.09, "max_err": 0.14},
+        29: {"n_atoms": 120, "mae": 0.02, "p90": 0.04, "max_err": 0.08},
+    }
+
+    # 1. Missing model_file with require_model_file=True -> skips without setting converged
+    state_missing = EnsembleState(
+        configs=["train.xyz"],
+        iteration=1,
+        element_metrics=metrics,
+        calculation_kwargs={"convergence": {"max_element_mae": 0.08}},
+    )
+    out_skip = run_convergence_check(state_missing)
+    assert "converged" not in out_skip
+    assert "convergence_report" not in out_skip
+
+    # 2. Existing non-empty model_file -> evaluates and logs table
+    model_file = tmp_path / "pot_v1.model"
+    model_file.write_text("weights", encoding="utf-8")
+    state_pass = EnsembleState(
+        configs=["train.xyz"],
+        iteration=1,
+        model_file=str(model_file),
+        element_metrics=metrics,
+        calculation_kwargs={
+            "convergence": {"max_element_mae": 0.08, "max_element_p90": 0.10}
+        },
+    )
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        out_pass = run_convergence_check(state_pass)
+    assert out_pass["converged"] is True
+    assert out_pass["convergence_report"]["failing_elements"] == []
+    assert "CONVERGED" in "\n".join(r.message for r in caplog.records)
+
+    # 3. require_model_file=False (zero-selection shortcut) evaluates latest metrics even without model_file
+    state_zero_sel_fail = EnsembleState(
+        configs=["sel.xyz"],
+        iteration=2,
+        selected_count=0,
+        element_metrics=metrics,
+        calculation_kwargs={
+            "convergence": {"max_element_p90": {"C": 0.05, "Cu": 0.05}}
+        },
+    )
+    out_fail = run_convergence_check(state_zero_sel_fail, require_model_file=False)
+    assert out_fail["converged"] is False
+    assert out_fail["convergence_report"]["failing_elements"] == ["C"]
+
+
+def test_switch_to_pathmd_generation_forwards_uq_threshold_and_key():
+    """Verify switch_to_pathmd_generation preserves default None/MACE_max_uq_p90 and forwards configured UQ settings."""
+    # Default: uq_threshold=None, uq_key="MACE_max_uq_p90"
+    state_default = EnsembleState(configs=["in.xyz"], calculation_kwargs={})
+    res_default = switch_to_pathmd_generation(state_default)
+    strat_default = res_default["structure_gen_strategy"]
+    assert isinstance(strat_default, MDGen)
+    assert strat_default.uq_threshold is None
+    assert strat_default.uq_key == "MACE_max_uq_p90"
+
+    # Configured in initial_sampling
+    state_init = EnsembleState(
+        configs=["in.xyz"],
+        calculation_kwargs={
+            "initial_sampling": {
+                "uq_threshold": 0.25,
+                "uq_key": "MACE_max_uq",
+                "neb__structure_gen_params": {"steps": 10},
+            }
+        },
+    )
+    res_init = switch_to_pathmd_generation(state_init)
+    strat_init = res_init["structure_gen_strategy"]
+    assert isinstance(strat_init, MDGen)
+    assert strat_init.uq_threshold == 0.25
+    assert strat_init.uq_key == "MACE_max_uq"
+
+
+def test_analyse_neb_pathways_forwards_show_uq_and_force_tol_fallback(tmp_path):
+    """Verify analyse_neb_pathways forwards show_uq and falls back to uncertainty_selection.force_tol_eVA."""
+    dummy_xyz = tmp_path / "neb_path.xyz"
+    dummy_xyz.write_text("", encoding="utf-8")
+
+    mock_analyzer = MagicMock()
+    mock_analyzer.save_plots.return_value = {
+        "multiple_pathways": [],
+        "mep_pathways": [],
+        "fmax_distribution": [],
+    }
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. Default show_uq=True and force_tol_eVA fallback from uncertainty_selection
+        state_fb = EnsembleState(
+            configs=[str(dummy_xyz)],
+            iteration=1,
+            step_counter=5,
+            calculation_kwargs={
+                "uncertainty_selection": {"force_tol_eVA": 0.12},
+                "neb_analysis": {"prefixes": ("MACE", "DFT")},
+            },
+        )
+        with patch("mlipflow.core.NEBAnalysis.from_file", return_value=mock_analyzer):
+            analyse_neb_pathways(state_fb)
+        kw_fb = mock_analyzer.save_plots.call_args.kwargs
+        assert kw_fb["show_uq"] is True
+        assert kw_fb["force_tol_eVA"] == 0.12
+
+        # 2. Explicit overrides in neb_analysis take precedence
+        mock_analyzer.save_plots.reset_mock()
+        state_exp = EnsembleState(
+            configs=[str(dummy_xyz)],
+            iteration=1,
+            step_counter=6,
+            calculation_kwargs={
+                "uncertainty_selection": {"force_tol_eVA": 0.12},
+                "neb_analysis": {"show_uq": False, "force_tol_eVA": 0.08},
+            },
+        )
+        with patch("mlipflow.core.NEBAnalysis.from_file", return_value=mock_analyzer):
+            analyse_neb_pathways(state_exp)
+        kw_exp = mock_analyzer.save_plots.call_args.kwargs
+        assert kw_exp["show_uq"] is False
+        assert kw_exp["force_tol_eVA"] == 0.08
     finally:
         os.chdir(cwd)
