@@ -119,11 +119,20 @@ class MACEModel(MLIPStrategy):
         """
         super().__init__(run_mode=run_mode, mlip_name=mlip_name)
         self.mlip_prefix = "MACE_"
+        self.d3_prefix = "MACED3_"
         self.mace_config = mace_config
         self.model_file = f"{mlip_name}.model"
         self.uq_file: str | None = (
             uq_file if uq_file is not None else f"{mlip_name}_llpr.pt"
         )
+
+    def active_prefix(
+        self, dispersion: bool = True, record_raw_mace: bool = True
+    ) -> str:
+        """Return the effective output prefix for the active PES (``MACED3_`` or ``MACE_``)."""
+        if dispersion and record_raw_mace:
+            return self.d3_prefix
+        return self.mlip_prefix
 
     def set_model_name(self, mlip_name: str, uq_file: str | None = None) -> None:
         """Update model name and synchronize ``model_file`` and ``uq_file``.
@@ -155,6 +164,7 @@ class MACEModel(MLIPStrategy):
         compute_uq: bool = True,
         primary_delta: float = 0.50,
         p90_delta: float | None = 0.10,
+        record_raw_mace: bool = True,
     ) -> tuple:
         """Return a pickle-safe calculator recipe ``(cls, args, kwargs)``.
 
@@ -195,6 +205,9 @@ class MACEModel(MLIPStrategy):
             Miscoverage level for ``MACE_atom_uq`` / ``MACE_max_uq``.
         p90_delta : float or None, default=0.10
             Optional secondary miscoverage level for ``MACE_max_uq_p90``.
+        record_raw_mace : bool, default=True
+            If True and ``dispersion=True``, record dispersion-free ``MACE_*``
+            alongside dispersion-corrected ``MACED3_*`` in a single pass.
 
         Returns
         -------
@@ -241,6 +254,8 @@ class MACEModel(MLIPStrategy):
                     "atom_indices": atom_indices,
                     "exclude_fixed": exclude_fixed,
                     "prefix": self.mlip_prefix,
+                    "d3_prefix": self.d3_prefix,
+                    "record_raw_mace": record_raw_mace,
                     "primary_delta": primary_delta,
                     "p90_delta": p90_delta,
                     "compute_uq": True,
@@ -260,6 +275,8 @@ class MACEModel(MLIPStrategy):
                     "atom_indices": atom_indices,
                     "exclude_fixed": exclude_fixed,
                     "prefix": self.mlip_prefix,
+                    "d3_prefix": self.d3_prefix,
+                    "record_raw_mace": record_raw_mace,
                     "primary_delta": primary_delta,
                     "p90_delta": p90_delta,
                     "compute_uq": False,

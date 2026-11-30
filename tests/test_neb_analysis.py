@@ -353,8 +353,80 @@ def test_save_plots_forwards_uq_kwargs(single_path, tmp_path):
     assert Path(saved["mep_pathways"][0]).exists()
 
 
+@pytest.mark.unit
+def test_extract_uq_all_nan_and_maced3_fallback(single_path):
+    """Verify all-NaN UQ returns None (keeps 2-panel MEP) and MACED3 falls back to MACE_max_uq."""
+    all_nan_path = _attach_mace_uq(
+        single_path, [float("nan"), float("inf"), None, float("nan"), None]
+    )
+    neb_nan = NEBAnalysis(all_nan_path)
+    assert neb_nan._extract_uq(all_nan_path, "MACE") is None
+    neb_nan.plot_multiple_pathways(prefixes=("MACE", "DFT"))
+    fig_nan = next(iter(neb_nan.plot_mep_pathways(prefixes=("MACE", "DFT")).values()))
+    assert len(fig_nan.axes) == 2
+
+    uq_path = _attach_mace_uq(
+        single_path, [0.03, 0.07, 0.14, 0.06, 0.02], [0.05, 0.11, 0.21, 0.09, 0.04]
+    )
+    neb_uq = NEBAnalysis(uq_path)
+    fb_res = neb_uq._extract_uq(uq_path, "MACED3", allow_base_fallback=True)
+    assert fb_res is not None
+    np.testing.assert_allclose(fb_res[0], [0.03, 0.07, 0.14, 0.06, 0.02])
+    assert neb_uq._extract_uq(uq_path, "MACED3", allow_base_fallback=False) is None
+
+
+@pytest.mark.unit
+def test_neb_maced3_and_mace_deduplicates_uq_in_comparison_and_mep(single_path):
+    """Verify MACED3+DFT shows UQ via fallback while MACED3+MACE+DFT deduplicates UQ in both comparison and MEP."""
+    dual_path = _attach_mace_uq(
+        single_path, [0.03, 0.07, 0.14, 0.06, 0.02], [0.05, 0.11, 0.21, 0.09, 0.04]
+    )
+    for at in dual_path:
+        at.info["MACED3_energy"] = at.info["MACE_energy"] - 0.5
+        at.arrays["MACED3_forces"] = at.arrays["MACE_forces"] * 1.1
+
+    neb_dual = NEBAnalysis(dual_path)
+
+    # 1. plot_comparison: MACED3+DFT annotates 5 points; MACED3+MACE+DFT still annotates 5 (not 10)
+    fig_cmp_d3 = neb_dual.plot_comparison(
+        path_index=0, prefixes=("MACED3", "DFT"), show_uq=True
+    )
+    assert len(fig_cmp_d3.axes[0].texts) == 5
+
+    fig_cmp_both = neb_dual.plot_comparison(
+        path_index=0, prefixes=("MACED3", "MACE", "DFT"), show_uq=True
+    )
+    assert len(fig_cmp_both.axes[0].texts) == 5
+
+    # 2. plot_mep_pathways: MACED3+DFT renders 3 panels; MACED3+MACE+DFT plots UQ band once (no duplicate)
+    neb_dual.plot_multiple_pathways(prefixes=("MACED3", "DFT"))
+    fig_mep_d3 = next(
+        iter(
+            neb_dual.plot_mep_pathways(
+                prefixes=("MACED3", "DFT"), show_uq=True, force_tol_eVA=0.10
+            ).values()
+        )
+    )
+    assert len(fig_mep_d3.axes) == 3
+    assert len(fig_mep_d3.axes[2].collections) == 1
+
+    neb_dual.plot_multiple_pathways(prefixes=("MACED3", "MACE", "DFT"))
+    fig_mep_both = next(
+        iter(
+            neb_dual.plot_mep_pathways(
+                prefixes=("MACED3", "MACE", "DFT"), show_uq=True, force_tol_eVA=0.10
+            ).values()
+        )
+    )
+    assert len(fig_mep_both.axes) == 3
+    ax_uq = fig_mep_both.axes[2]
+    # Single shaded band + 3 lines (MACE max UQ, MACE p90 UQ, tol) — NOT duplicated for MACED3
+    assert len(ax_uq.collections) == 1
+    assert len(ax_uq.lines) == 3
+
+
 def test_neb_analysis_real_mace_llpr_roundtrip(tmp_path):
-    """Real Cu(100) + mace_test.model -> MACELLPRCalculator -> extxyz -> NEBAnalysis adaptive 3-panel MEP plot."""
+    """Real Cu(100) + mace_test.model -> MACELLPRCalculator(dispersion=True) -> extxyz -> NEBAnalysis dual MACE/MACED3/DFT 3-panel MEP plot."""
     data_dir = Path(__file__).resolve().parent / "data"
     model_path = data_dir / "mace_test.model"
     all_frames = read(data_dir / "test_data.xyz", ":")
@@ -389,14 +461,14 @@ def test_neb_analysis_real_mace_llpr_roundtrip(tmp_path):
     llpr_calc = MACELLPRCalculator(
         model_paths=str(model_path),
         uq_file=str(uq_file),
-        dispersion=False,
+        dispersion=True,
         dtype="float32",
         device="cpu",
         atom_indices=atom_slice,
         exclude_fixed=False,
     )
 
-    # Build a 5-image Cu(100) pathway with real MACELLPRCalculator UQ + synthetic DFT (no DFT UQ)
+    # Single-pass dual recording: MACELLPRCalculator(dispersion=True) populates BOTH MACE_* and MACED3_* + UQ!
     base = all_frames[0].copy()
     neb_images = []
     for idx in range(5):
@@ -405,13 +477,17 @@ def test_neb_analysis_real_mace_llpr_roundtrip(tmp_path):
         pos[64:] += np.array([0.08 * idx, 0.0, 0.02 * np.sin(np.pi * idx / 4.0)])
         img.set_positions(pos)
         img.calc = llpr_calc
-        e_mace = float(img.get_potential_energy())
-        f_mace = img.get_forces().copy()
+        img.get_forces()
         img.calc = None
-        img.info["MACE_energy"] = e_mace
-        img.arrays["MACE_forces"] = f_mace
-        img.info["DFT_energy"] = e_mace + 0.05 * np.sin(np.pi * idx / 4.0)
-        img.arrays["DFT_forces"] = f_mace * 1.02
+        assert "MACE_energy" in img.info
+        assert "MACED3_energy" in img.info
+        assert "MACE_forces" in img.arrays
+        assert "MACED3_forces" in img.arrays
+        assert abs(img.info["MACED3_energy"] - img.info["MACE_energy"]) > 1e-2
+        img.info["DFT_energy"] = img.info["MACE_energy"] + 0.05 * np.sin(
+            np.pi * idx / 4.0
+        )
+        img.arrays["DFT_forces"] = img.arrays["MACE_forces"] * 1.02
         img.info["species"] = "tFUR+2H" if idx == 0 else "tFURao+H"
         neb_images.append(img)
 
@@ -419,16 +495,17 @@ def test_neb_analysis_real_mace_llpr_roundtrip(tmp_path):
     write(neb_xyz, neb_images, format="extxyz")
 
     analyzer = NEBAnalysis.from_file(neb_xyz)
-    analyzer.plot_multiple_pathways(prefixes=("MACE", "DFT"))
+    analyzer.plot_multiple_pathways(prefixes=("MACED3", "MACE", "DFT"))
     mep_figs = analyzer.plot_mep_pathways(
-        prefixes=("MACE", "DFT"), show_uq=True, force_tol_eVA=0.10
+        prefixes=("MACED3", "MACE", "DFT"), show_uq=True, force_tol_eVA=0.10
     )
     fig = next(iter(mep_figs.values()))
     assert len(fig.axes) == 3
+    assert len(fig.axes[2].collections) == 1
 
     saved = analyzer.save_plots(
         tmp_path / "neb_plots",
-        prefixes=("MACE", "DFT"),
+        prefixes=("MACED3", "MACE", "DFT"),
         show_uq=True,
         force_tol_eVA=0.10,
     )

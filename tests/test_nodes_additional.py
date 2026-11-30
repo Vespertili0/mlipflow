@@ -10,6 +10,8 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.io import read, write
 
+from mlipflow.adapters.wflio import MACELLPRCalculator
+from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.graphflow.nodes import (
     EnsembleState,
     analyse_neb_pathways,
@@ -21,6 +23,7 @@ from mlipflow.graphflow.nodes import (
     run_mace_fit,
     run_mlip_sp,
     run_mlip_structure_generation,
+    run_post_fit_calibration,
     run_rattle_perturbation,
     run_topology_relabel,
     switch_to_neb_generation,
@@ -683,3 +686,154 @@ def test_analyse_neb_pathways_forwards_show_uq_and_force_tol_fallback(tmp_path):
         assert kw_exp["force_tol_eVA"] == 0.08
     finally:
         os.chdir(cwd)
+
+
+def test_structure_generation_dual_mace_d3_tags_and_stale_d3_cleanup(tmp_path):
+    """Verify OPTGen with dispersion=True renames last_op__* to MACED3_* preserving MACE_*, while dispersion=False strips stale MACED3_*."""
+    in_at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    in_file = tmp_path / "in.xyz"
+    write(in_file, [in_at])
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. dispersion=True -> MACELLPRCalculator recipe -> last_op__* renamed to MACED3_*, raw MACE_* preserved
+        mlip_d3 = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+        gen_d3 = OPTGen(params={"steps": 1})
+
+        def _fake_opt_d3(in_file, out_file, **_kw):
+            at = read(in_file[0] if isinstance(in_file, list) else in_file)
+            at.info["MACE_energy"] = -10.0
+            at.arrays["MACE_forces"] = np.full((2, 3), 0.5)
+            at.info["last_op__optimize_energy"] = -10.6
+            at.arrays["last_op__optimize_forces"] = np.full((2, 3), 0.8)
+            write(out_file[0] if isinstance(out_file, list) else out_file, [at])
+
+        gen_d3.generate_new_structures = MagicMock(side_effect=_fake_opt_d3)
+        state_d3 = EnsembleState(
+            configs=[str(in_file)],
+            iteration=1,
+            step_counter=1,
+            mlip_strategy=mlip_d3,
+            structure_gen_strategy=gen_d3,
+            calculation_kwargs={"mlip_gen": {"dispersion": True}},
+        )
+        res_d3 = run_mlip_structure_generation(state_d3)
+        out_d3 = read(res_d3["configs"][0])
+        assert out_d3.info["MACE_energy"] == pytest.approx(-10.0)
+        assert out_d3.info["MACED3_energy"] == pytest.approx(-10.6)
+        assert "last_op__optimize_energy" not in out_d3.info
+        np.testing.assert_allclose(out_d3.arrays["MACE_forces"], 0.5)
+        np.testing.assert_allclose(out_d3.arrays["MACED3_forces"], 0.8)
+
+        # 2. dispersion=False -> raw MACECalculator recipe -> last_op__* renamed to MACE_* AND stale MACED3_* stripped
+        mlip_nod3 = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+        gen_nod3 = OPTGen(params={"steps": 1})
+
+        def _fake_opt_nod3(in_file, out_file, **_kw):
+            at = read(in_file[0] if isinstance(in_file, list) else in_file)
+            at.info["MACED3_energy"] = -999.0
+            at.arrays["MACED3_forces"] = np.full((2, 3), 9.0)
+            at.info["last_op__optimize_energy"] = -10.1
+            at.arrays["last_op__optimize_forces"] = np.full((2, 3), 0.3)
+            write(out_file[0] if isinstance(out_file, list) else out_file, [at])
+
+        gen_nod3.generate_new_structures = MagicMock(side_effect=_fake_opt_nod3)
+        state_nod3 = EnsembleState(
+            configs=[str(in_file)],
+            iteration=1,
+            step_counter=2,
+            mlip_strategy=mlip_nod3,
+            structure_gen_strategy=gen_nod3,
+            calculation_kwargs={"mlip_gen": {"dispersion": False}},
+        )
+        res_nod3 = run_mlip_structure_generation(state_nod3)
+        out_nod3 = read(res_nod3["configs"][0])
+        assert out_nod3.info["MACE_energy"] == pytest.approx(-10.1)
+        assert "MACED3_energy" not in out_nod3.info
+        assert "MACED3_forces" not in out_nod3.arrays
+        np.testing.assert_allclose(out_nod3.arrays["MACE_forces"], 0.3)
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_post_fit_calibration_dispersion_defaults_and_single_loader(tmp_path):
+    """Verify run_post_fit_calibration defaults dispersion to dft_scf.dftd3 (False) and loads a single MACELLPRCalculator when dispersion=True."""
+    model_file = tmp_path / "pot_v0.model"
+    model_file.write_text("weights", encoding="utf-8")
+    train_xyz = tmp_path / "train.xyz"
+    test_xyz = tmp_path / "test.xyz"
+    at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    at.arrays["DFT_forces"] = np.zeros((2, 3))
+    write(train_xyz, [at])
+    write(test_xyz, [at])
+
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+    captured: list[tuple[object, object]] = []
+
+    def _fake_fit(self, *args, **kwargs):
+        _ = args, kwargs
+
+    def _fake_cal(self, *args, **kwargs):
+        _ = args
+        captured.append((kwargs.get("mace_calc"), kwargs.get("force_calc")))
+        return {
+            "per_element": {
+                1: {
+                    "n_atoms": 2,
+                    "mae": 0.01,
+                    "p90": 0.02,
+                    "max_err": 0.03,
+                    "spearman": 1.0,
+                }
+            }
+        }
+
+    def _fake_save(self, path):
+        Path(path).write_text("pt", encoding="utf-8")
+
+    # 1. Default (dft_scf.dftd3 absent -> dispersion=False): uses MACECalculator, not MACELLPRCalculator
+    state_default = EnsembleState(
+        configs=[str(train_xyz)],
+        last_training_configs=[str(train_xyz)],
+        last_test_configs=[str(test_xyz)],
+        model_file=str(model_file),
+        mlip_strategy=mlip,
+        calculation_kwargs={"mlip_sp": {"dispersion": True}},
+    )
+    with (
+        patch(
+            "mlipflow.graphflow.nodes.MACECalculator", return_value="raw_mace_calc"
+        ) as mock_mace,
+        patch.object(PerElementLLPR, "fit", new=_fake_fit),
+        patch.object(PerElementLLPR, "calibrate", new=_fake_cal),
+        patch.object(PerElementLLPR, "save", new=_fake_save),
+    ):
+        run_post_fit_calibration(state_default)
+    mock_mace.assert_called_once()
+    assert captured[-1] == ("raw_mace_calc", "raw_mace_calc")
+
+    # 2. dft_scf.dftd3=True -> dispersion=True -> single MACELLPRCalculator instance for both mace_calc and force_calc
+    captured.clear()
+    state_d3 = EnsembleState(
+        configs=[str(train_xyz)],
+        last_training_configs=[str(train_xyz)],
+        last_test_configs=[str(test_xyz)],
+        model_file=str(model_file),
+        mlip_strategy=mlip,
+        calculation_kwargs={"dft_scf": {"dftd3": True}},
+    )
+    with (
+        patch("mlipflow.graphflow.nodes.MACECalculator") as mock_mace_unused,
+        patch.object(PerElementLLPR, "fit", new=_fake_fit),
+        patch.object(PerElementLLPR, "calibrate", new=_fake_cal),
+        patch.object(PerElementLLPR, "save", new=_fake_save),
+    ):
+        run_post_fit_calibration(state_d3)
+    mock_mace_unused.assert_not_called()
+    m_calc, f_calc = captured[-1]
+    assert isinstance(m_calc, MACELLPRCalculator)
+    assert m_calc is f_calc
+    assert m_calc.dispersion is True
+    assert m_calc.compute_uq is False
+    assert m_calc.record_raw_mace is False

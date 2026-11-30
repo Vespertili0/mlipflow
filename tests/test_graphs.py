@@ -8,12 +8,12 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from ase.calculators.mixing import SumCalculator
 from ase.constraints import FixAtoms
 from ase.io import read, write
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet, OutputSpec
 
+from mlipflow.adapters.wflio import MACELLPRCalculator
 from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.graphflow.activelearner import route_mlip_training
 from mlipflow.graphflow.graphs import (
@@ -509,15 +509,16 @@ def test_execute_mlip_training_block_post_fit_calibration(tmp_path, caplog):
         for sym in ("H", "C", "O", "Cu"):
             assert sym in log_text
 
-        # Verify dispersion=True wraps MACECalculator + TorchDFTD3Calculator in SumCalculator
+        # Verify dispersion=True uses a single MACELLPRCalculator(dispersion=True, compute_uq=False, record_raw_mace=False)
         # AND tightening a single element ("C") flips converged -> False and logs failing species
-        captured_force_calcs = []
+        captured_calcs: list[tuple[object, object]] = []
         orig_calibrate = PerElementLLPR.calibrate
 
         def _spy_calibrate(self, *args, **kwargs):
-            captured_force_calcs.append(kwargs.get("force_calc"))
-            # Avoid running real D3 forces here by swapping force_calc to mace_calc after inspection
-            kwargs["force_calc"] = kwargs.get("mace_calc")
+            captured_calcs.append((kwargs.get("mace_calc"), kwargs.get("force_calc")))
+            # Avoid running real D3 forces here by swapping force_calc to raw internal MACE calc after inspection
+            kwargs["force_calc"] = real_calc
+            kwargs["mace_calc"] = real_calc
             return orig_calibrate(self, *args, **kwargs)
 
         state_disp = EnsembleState(
@@ -547,9 +548,13 @@ def test_execute_mlip_training_block_post_fit_calibration(tmp_path, caplog):
         ):
             result_fail = execute_mlip_training_block().invoke(state_disp)
 
-        assert len(captured_force_calcs) == 1
-        assert isinstance(captured_force_calcs[0], SumCalculator)
-        assert len(captured_force_calcs[0].mixer.calcs) == 2
+        assert len(captured_calcs) == 1
+        m_calc, f_calc = captured_calcs[0]
+        assert isinstance(m_calc, MACELLPRCalculator)
+        assert m_calc is f_calc
+        assert m_calc.dispersion is True
+        assert m_calc.compute_uq is False
+        assert m_calc.record_raw_mace is False
         assert result["model_file"] == mlip_strategy.model_file
         assert result_fail["converged"] is False
         assert result_fail["convergence_report"]["failing_elements"] == ["C"]

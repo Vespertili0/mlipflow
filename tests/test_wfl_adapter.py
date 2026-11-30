@@ -18,7 +18,10 @@ from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 from wfl.utils.parallel import construct_calculator_picklesafe
 
 from mlipflow.adapters.wflio import ForceCheck, MACELLPRCalculator, select_config
-from mlipflow.core.single_point import run_single_point
+from mlipflow.core.single_point import (
+    resolve_calculator_output_prefix,
+    run_single_point,
+)
 from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.strategies.mlip import MACEModel
 
@@ -271,6 +274,156 @@ def test_macellpr_calculator_pickle_cache_hit_and_missing_p90(tmp_path):
         assert "MACE_max_uq_p90" not in at4.info
 
 
+def test_macellpr_calculator_dual_recording_incremental_cache_and_stale_d3_cleanup(
+    tmp_path,
+):
+    """Verify incremental energy->forces->stress dual caching, non-aliased cache hits, stale MACED3_* stripping, and prefix resolution."""
+
+    class _DummyMACE:
+        def __init__(self, **_kwargs):
+            self.results = {}
+
+        def calculate(self, atoms, properties, system_changes):
+            _ = system_changes
+            for prop in properties:
+                if prop == "energy":
+                    self.results["energy"] = -10.0
+                elif prop == "forces":
+                    self.results["forces"] = np.ones((len(atoms), 3), dtype=np.float64)
+                elif prop == "stress":
+                    self.results["stress"] = np.zeros(6, dtype=np.float64)
+
+    class _DummyD3:
+        def __init__(self, **_kwargs):
+            self.results = {}
+
+        def calculate(self, atoms, properties, system_changes):
+            _ = system_changes
+            for prop in properties:
+                if prop == "energy":
+                    self.results["energy"] = -0.5
+                elif prop == "forces":
+                    self.results["forces"] = np.full(
+                        (len(atoms), 3), 0.25, dtype=np.float64
+                    )
+                elif prop == "stress":
+                    self.results["stress"] = np.full(6, 0.1, dtype=np.float64)
+
+    with (
+        patch("mlipflow.adapters.wflio.MACECalculator", side_effect=_DummyMACE),
+        patch("mlipflow.adapters.wflio.TorchDFTD3Calculator", side_effect=_DummyD3),
+    ):
+        calc = MACELLPRCalculator(
+            model_paths=str(tmp_path / "pot.model"),
+            uq_file=None,
+            dispersion=True,
+            compute_uq=False,
+        )
+
+        # 1. Incremental calls on same geometry (energy -> forces -> stress, system_changes=[] after 1st)
+        at1 = Atoms(
+            "CuO", positions=[[0, 0, 0], [0, 0, 1.5]], pbc=True, cell=[10, 10, 10]
+        )
+        at1.calc = calc
+
+        assert at1.get_potential_energy() == pytest.approx(-10.5)
+        assert at1.info["MACE_energy"] == pytest.approx(-10.0)
+        assert at1.info["MACED3_energy"] == pytest.approx(-10.5)
+
+        f1 = at1.get_forces()
+        np.testing.assert_allclose(f1, 1.25)
+        # Prior energy keys must NOT be clobbered by the subsequent forces-only call
+        assert at1.info["MACE_energy"] == pytest.approx(-10.0)
+        assert at1.info["MACED3_energy"] == pytest.approx(-10.5)
+        np.testing.assert_allclose(at1.arrays["MACE_forces"], 1.0)
+        np.testing.assert_allclose(at1.arrays["MACED3_forces"], 1.25)
+
+        s1 = at1.get_stress()
+        np.testing.assert_allclose(s1, 0.1)
+        assert at1.info["MACE_energy"] == pytest.approx(-10.0)
+        assert at1.info["MACED3_energy"] == pytest.approx(-10.5)
+        np.testing.assert_allclose(at1.arrays["MACE_forces"], 1.0)
+        np.testing.assert_allclose(at1.arrays["MACED3_forces"], 1.25)
+        np.testing.assert_allclose(at1.info["MACE_stress"], 0.0)
+        np.testing.assert_allclose(at1.info["MACED3_stress"], 0.1)
+
+        # 2. Identical consecutive frame cache hit receives non-aliased copies
+        at2 = Atoms(
+            "CuO", positions=[[0, 0, 0], [0, 0, 1.5]], pbc=True, cell=[10, 10, 10]
+        )
+        at2.calc = calc
+        assert at2.get_potential_energy() == pytest.approx(-10.5)
+        np.testing.assert_allclose(at2.get_forces(), 1.25)
+        assert at2.info["MACE_energy"] == pytest.approx(-10.0)
+        assert at2.info["MACED3_energy"] == pytest.approx(-10.5)
+        assert at2.arrays["MACE_forces"] is not at1.arrays["MACE_forces"]
+        assert at2.arrays["MACED3_forces"] is not at1.arrays["MACED3_forces"]
+        assert at2.info["MACE_stress"] is not at1.info["MACE_stress"]
+        np.testing.assert_allclose(at2.arrays["MACE_forces"], 1.0)
+        np.testing.assert_allclose(at2.arrays["MACED3_forces"], 1.25)
+
+        # 3. dispersion=False strips stale MACED3_* keys from atoms
+        calc_nodisp = MACELLPRCalculator(
+            model_paths=str(tmp_path / "pot.model"),
+            uq_file=None,
+            dispersion=False,
+            compute_uq=False,
+        )
+        at_stale = Atoms(
+            "CuO", positions=[[0, 0, 0], [0, 0, 1.5]], pbc=True, cell=[10, 10, 10]
+        )
+        at_stale.info["MACED3_energy"] = -999.0
+        at_stale.info["MACED3_stress"] = np.ones(6)
+        at_stale.arrays["MACED3_forces"] = np.full((2, 3), 9.0)
+        at_stale.calc = calc_nodisp
+        assert at_stale.get_potential_energy() == pytest.approx(-10.0)
+        assert "MACED3_energy" not in at_stale.info
+        assert "MACED3_stress" not in at_stale.info
+        assert "MACED3_forces" not in at_stale.arrays
+
+        # 4. Duck-typed resolve_calculator_output_prefix on recipes and live instances
+        recipe_d3 = (
+            MACELLPRCalculator,
+            [],
+            {
+                "model_paths": "pot.model",
+                "dispersion": True,
+                "record_raw_mace": True,
+                "prefix": "MACE_",
+                "d3_prefix": "MACED3_",
+            },
+        )
+        recipe_nodisp = (
+            MACELLPRCalculator,
+            [],
+            {
+                "model_paths": "pot.model",
+                "dispersion": False,
+                "record_raw_mace": True,
+                "prefix": "MACE_",
+                "d3_prefix": "MACED3_",
+            },
+        )
+        recipe_noraw = (
+            MACELLPRCalculator,
+            [],
+            {
+                "model_paths": "pot.model",
+                "dispersion": True,
+                "record_raw_mace": False,
+                "prefix": "MACE_",
+                "d3_prefix": "MACED3_",
+            },
+        )
+        assert resolve_calculator_output_prefix(recipe_d3, "MACE_") == "MACED3_"
+        assert resolve_calculator_output_prefix(recipe_d3, "CUSTOM_") == "CUSTOM_"
+        assert resolve_calculator_output_prefix(recipe_nodisp, "MACE_") == "MACE_"
+        assert resolve_calculator_output_prefix(recipe_noraw, "MACE_") == "MACE_"
+        assert resolve_calculator_output_prefix(calc, "MACE_") == "MACED3_"
+        assert resolve_calculator_output_prefix(calc, "CUSTOM_") == "CUSTOM_"
+        assert resolve_calculator_output_prefix(calc_nodisp, "MACE_") == "MACE_"
+
+
 def test_macellpr_calculator_real_mace_equivalence_and_single_point(tmp_path):
     """Real mace_test.model + Cu(100) test: SumCalculator equivalence, single-pass run_single_point, and construct_calculator_picklesafe."""
     data_dir = Path(__file__).resolve().parent / "data"
@@ -381,7 +534,7 @@ def test_macellpr_calculator_real_mace_equivalence_and_single_point(tmp_path):
     out_frames = read(sp_out, ":")
     assert len(out_frames) == 3
     src_frames_sp = [all_frames[0], all_frames[0], all_frames[1]]
-    for at, src_at in zip(out_frames, src_frames_sp, strict=True):
+    for idx, (at, src_at) in enumerate(zip(out_frames, src_frames_sp, strict=True)):
         exp_atom50, exp_max50 = llpr.score_atoms(
             src_at, ref_mace, atom_indices=atom_slice, exclude_fixed=False, delta=0.50
         )
@@ -390,6 +543,8 @@ def test_macellpr_calculator_real_mace_equivalence_and_single_point(tmp_path):
         )
         assert "MACE_energy" in at.info
         assert "MACE_forces" in at.arrays
+        assert "MACED3_energy" in at.info
+        assert "MACED3_forces" in at.arrays
         assert "MACE_atom_uq" in at.arrays
         assert "MACE_max_uq" in at.info
         assert "MACE_max_uq_p90" in at.info
@@ -400,9 +555,19 @@ def test_macellpr_calculator_real_mace_equivalence_and_single_point(tmp_path):
         np.testing.assert_allclose(at.arrays["MACE_atom_uq"], exp_atom50, rtol=1e-5)
         assert at.info["MACE_max_uq"] == pytest.approx(exp_max50, rel=1e-5)
         assert at.info["MACE_max_uq_p90"] == pytest.approx(exp_max10, rel=1e-5)
+        # Frame 0 and 1 are all_frames[0]: verify exact dispersion-free vs dispersion-corrected parity
+        if idx in (0, 1):
+            assert abs(at.info["MACE_energy"] - e_ref_nodisp) < 1e-5
+            assert float(np.max(np.abs(at.arrays["MACE_forces"] - f_ref_nodisp))) < 1e-5
+            assert abs(at.info["MACED3_energy"] - e_ref_disp) < 1e-5
+            assert float(np.max(np.abs(at.arrays["MACED3_forces"] - f_ref_disp))) < 1e-5
+            assert abs(at.info["MACED3_energy"] - at.info["MACE_energy"]) > 1e-2
     # Identical consecutive frames must produce identical energies and UQ
     assert out_frames[0].info["MACE_energy"] == pytest.approx(
         out_frames[1].info["MACE_energy"]
+    )
+    assert out_frames[0].info["MACED3_energy"] == pytest.approx(
+        out_frames[1].info["MACED3_energy"]
     )
     assert out_frames[0].info["MACE_max_uq"] == pytest.approx(
         out_frames[1].info["MACE_max_uq"]

@@ -316,21 +316,31 @@ class NEBAnalysis:
 
     @staticmethod
     def _extract_uq(
-        path: list[Atoms], prefix: str
+        path: list[Atoms], prefix: str, *, allow_base_fallback: bool = True
     ) -> tuple[np.ndarray, np.ndarray | None] | None:
         """Extract per-image LLPR uncertainty arrays for ``prefix`` from ``atoms.info``.
 
         Normalizes trailing underscores (``clean = prefix.rstrip("_")``) and reads
-        ``f"{clean}_max_uq"`` and optional ``f"{clean}_max_uq_p90"``. Returns
-        ``None`` when ``f"{clean}_max_uq"`` is absent on all images in ``path``;
-        partial or non-finite entries are represented as ``np.nan``.
+        ``f"{clean}_max_uq"`` and optional ``f"{clean}_max_uq_p90"``. When
+        ``allow_base_fallback=True`` and ``clean.endswith("D3")`` (e.g. ``"MACED3"``),
+        falls back to the dispersion-free base prefix (e.g. ``"MACE_max_uq"``)
+        if no ``MACED3_max_uq`` key exists. Returns ``None`` when no finite UQ
+        values exist on ``path``; partial or non-finite entries are represented
+        as ``np.nan``.
         """
         clean = prefix.rstrip("_")
         max_uq_key = f"{clean}_max_uq"
         p90_key = f"{clean}_max_uq_p90"
 
         if not any(max_uq_key in at.info for at in path):
-            return None
+            if allow_base_fallback and clean.endswith("D3") and len(clean) > 2:
+                base = clean[:-2]
+                max_uq_key = f"{base}_max_uq"
+                p90_key = f"{base}_max_uq_p90"
+                if not any(max_uq_key in at.info for at in path):
+                    return None
+            else:
+                return None
 
         def _to_finite_float(raw: object) -> float:
             if raw is None:
@@ -344,14 +354,29 @@ class NEBAnalysis:
         max_uq = np.array(
             [_to_finite_float(at.info.get(max_uq_key)) for at in path], dtype=float
         )
+        if not np.any(np.isfinite(max_uq)):
+            return None
+
         if any(p90_key in at.info for at in path):
             max_uq_p90: np.ndarray | None = np.array(
                 [_to_finite_float(at.info.get(p90_key)) for at in path], dtype=float
             )
+            if not np.any(np.isfinite(max_uq_p90)):
+                max_uq_p90 = None
         else:
             max_uq_p90 = None
 
         return max_uq, max_uq_p90
+
+    @staticmethod
+    def _should_allow_base_uq_fallback(prefix: str, prefixes: tuple[str, ...]) -> bool:
+        """Disable D3 -> base UQ fallback when the base prefix is also plotted."""
+        clean = prefix.rstrip("_")
+        if clean.endswith("D3") and len(clean) > 2:
+            clean_prefixes = {p.rstrip("_") for p in prefixes}
+            if clean[:-2] in clean_prefixes:
+                return False
+        return True
 
     def plot_band(
         self,
@@ -361,6 +386,7 @@ class NEBAnalysis:
         label=None,
         color=None,
         show_uq: bool = True,
+        allow_base_uq_fallback: bool = True,
     ):
         """
         Plots a single NEB band on a matplotlib axes object.
@@ -390,7 +416,9 @@ class NEBAnalysis:
         )
 
         if show_uq:
-            uq_data = self._extract_uq(path, prefix)
+            uq_data = self._extract_uq(
+                path, prefix, allow_base_fallback=allow_base_uq_fallback
+            )
             if uq_data is not None:
                 max_uq, _ = uq_data
                 for x_val, y_val, u_val in zip(
@@ -423,13 +451,16 @@ class NEBAnalysis:
         if ax is None:
             _fig, ax = plt.subplots(figsize=(8, 6))
 
-        for prefix in prefixes:
+        prefix_tuple = tuple(prefixes)
+        for prefix in prefix_tuple:
+            allow_fb = self._should_allow_base_uq_fallback(prefix, prefix_tuple)
             self.plot_band(
                 path_index=path_index,
                 prefix=prefix,
                 ax=ax,
                 label=prefix,
                 show_uq=show_uq,
+                allow_base_uq_fallback=allow_fb,
             )
 
         reaction = self.get_reaction_string(path_index)
@@ -560,10 +591,20 @@ class NEBAnalysis:
         # Fetching colors from matplotlib's current runtime color cycle
         color_cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
 
+        prefix_tuple = tuple(prefixes)
         for reaction_key, p_idx in self.mep_indices.items():
             path = self.paths[p_idx]
             uq_by_prefix = (
-                {prefix: self._extract_uq(path, prefix) for prefix in prefixes}
+                {
+                    prefix: self._extract_uq(
+                        path,
+                        prefix,
+                        allow_base_fallback=self._should_allow_base_uq_fallback(
+                            prefix, prefix_tuple
+                        ),
+                    )
+                    for prefix in prefix_tuple
+                }
                 if show_uq
                 else {}
             )

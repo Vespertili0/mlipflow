@@ -356,6 +356,14 @@ class TestHelpers:
         at.info["MACE_energy"] = 42.0
         assert _get_energy(at, "MACE_") == 42.0
 
+    def test_get_energy_prefers_maced3_over_mace(self):
+        """MACED3_energy should take priority over MACE_energy for basin ranking."""
+        at = Atoms("H", positions=[[0, 0, 0]])
+        at.info["MACE_energy"] = -10.0
+        at.info["MACED3_energy"] = -11.2
+        assert _get_energy(at, "MACE_") == -11.2
+        assert _get_energy(at, "MACE") == -11.2
+
     def test_get_energy_fallback_to_inf(self):
         """Missing energy should return inf."""
         at = Atoms("H", positions=[[0, 0, 0]])

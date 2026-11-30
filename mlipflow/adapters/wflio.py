@@ -195,6 +195,8 @@ class MACELLPRCalculator(Calculator):
         atom_indices: slice | Sequence[int] | np.ndarray | None = None,
         exclude_fixed: bool = True,
         prefix: str = "MACE_",
+        d3_prefix: str | None = None,
+        record_raw_mace: bool = True,
         primary_delta: float = 0.50,
         p90_delta: float | None = 0.10,
         compute_uq: bool = True,
@@ -219,7 +221,14 @@ class MACELLPRCalculator(Calculator):
         exclude_fixed : bool, default=True
             If True, excludes ASE ``FixAtoms`` constrained atoms from LLPR scoring.
         prefix : str, default="MACE_"
-            Prefix for ``atoms.arrays`` and ``atoms.info`` UQ keys.
+            Prefix for dispersion-free MACE properties and ``atoms.arrays`` / ``atoms.info`` UQ keys.
+        d3_prefix : str or None, optional
+            Prefix for dispersion-corrected MACE+D3 properties. Defaults to
+            ``f"{prefix.rstrip('_')}D3_"`` (i.e. ``"MACED3_"`` for ``prefix="MACE_"``).
+        record_raw_mace : bool, default=True
+            If True and ``dispersion=True``, attach both raw dispersion-free
+            ``{prefix}*`` and dispersion-corrected ``{d3_prefix}*`` properties
+            onto ``atoms`` in a single pass.
         primary_delta : float, default=0.50
             Miscoverage level for ``{prefix}atom_uq`` and ``{prefix}max_uq``.
         p90_delta : float or None, default=0.10
@@ -238,6 +247,10 @@ class MACELLPRCalculator(Calculator):
         self.atom_indices = atom_indices
         self.exclude_fixed = bool(exclude_fixed)
         self.prefix = str(prefix)
+        self.d3_prefix = (
+            str(d3_prefix) if d3_prefix is not None else f"{self.prefix.rstrip('_')}D3_"
+        )
+        self.record_raw_mace = bool(record_raw_mace)
         self.primary_delta = float(primary_delta)
         self.p90_delta = None if p90_delta is None else float(p90_delta)
         self.compute_uq = bool(compute_uq)
@@ -245,8 +258,35 @@ class MACELLPRCalculator(Calculator):
         self._mace_calc: MACECalculator | None = None
         self._dispersion_calc: TorchDFTD3Calculator | None = None
         self._llpr: PerElementLLPR | None = None
+        self._cached_dual_payload: dict[str, dict[str, Any]] | None = None
         self._cached_uq_payload: dict[str, Any] | None = None
         self._warned_missing_primary = False
+
+    @classmethod
+    def resolve_output_prefix_from_kwargs(
+        cls,
+        default_prefix: str,
+        *,
+        dispersion: bool = True,
+        record_raw_mace: bool = True,
+        prefix: str = "MACE_",
+        d3_prefix: str | None = None,
+        **_ignored: Any,
+    ) -> str:
+        """Resolve effective ``wfl`` output prefix for a recipe without clobbering raw MACE."""
+        if dispersion and record_raw_mace and default_prefix == prefix:
+            return d3_prefix if d3_prefix is not None else f"{prefix.rstrip('_')}D3_"
+        return default_prefix
+
+    def resolve_output_prefix(self, default_prefix: str) -> str:
+        """Resolve effective ``wfl`` output prefix for this live calculator instance."""
+        return self.resolve_output_prefix_from_kwargs(
+            default_prefix,
+            dispersion=self.dispersion,
+            record_raw_mace=self.record_raw_mace,
+            prefix=self.prefix,
+            d3_prefix=self.d3_prefix,
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         """Drop live PyTorch/LLPR objects and cached results before pickling."""
@@ -254,6 +294,7 @@ class MACELLPRCalculator(Calculator):
         state["_mace_calc"] = None
         state["_dispersion_calc"] = None
         state["_llpr"] = None
+        state["_cached_dual_payload"] = None
         state["_cached_uq_payload"] = None
         state["atoms"] = None
         state["results"] = {}
@@ -265,6 +306,7 @@ class MACELLPRCalculator(Calculator):
         self._mace_calc = None
         self._dispersion_calc = None
         self._llpr = None
+        self._cached_dual_payload = None
         self._cached_uq_payload = None
 
     def _ensure_initialized(self) -> None:
@@ -291,6 +333,27 @@ class MACELLPRCalculator(Calculator):
         target = atoms if atoms is not None else self.atoms
         return self._mace_calc.get_descriptors(target, invariants_only=invariants_only)
 
+    def _attach_cached_dual(
+        self, target: Atoms, *, prop_name: str | None = None
+    ) -> None:
+        """Attach cached dual MACE/MACED3 properties or drop stale D3 keys when dispersion=False."""
+        if not self.dispersion:
+            target.info.pop(f"{self.d3_prefix}energy", None)
+            target.info.pop(f"{self.d3_prefix}stress", None)
+            target.arrays.pop(f"{self.d3_prefix}forces", None)
+            return
+        if not self.record_raw_mace or self._cached_dual_payload is None:
+            return
+        for key, val in self._cached_dual_payload.get("info", {}).items():
+            target.info[key] = val.copy() if isinstance(val, np.ndarray) else val
+        d3_forces_key = f"{self.d3_prefix}forces"
+        for key, arr in self._cached_dual_payload.get("arrays", {}).items():
+            # When called from get_property("energy"), skip re-inserting {d3_prefix}forces
+            # so wfl's save_calc_results(prefix=d3_prefix) can call atoms.new_array cleanly.
+            if prop_name is not None and prop_name != "forces" and key == d3_forces_key:
+                continue
+            target.arrays[key] = arr.copy()
+
     def _attach_cached_uq(self, target: Atoms) -> None:
         """Attach cached UQ arrays and info metadata onto ``target`` without aliasing."""
         if self._cached_uq_payload is None:
@@ -304,13 +367,15 @@ class MACELLPRCalculator(Calculator):
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
-        """Return property and ensure cached UQ annotations are attached on cache hits."""
+        """Return property and ensure cached dual/UQ annotations are attached on cache hits."""
         result = super().get_property(
             name, atoms=atoms, allow_calculation=allow_calculation
         )
         target = atoms if atoms is not None else self.atoms
-        if target is not None and self.compute_uq and self.uq_file is not None:
-            self._attach_cached_uq(target)
+        if target is not None:
+            self._attach_cached_dual(target, prop_name=name)
+            if self.compute_uq and self.uq_file is not None:
+                self._attach_cached_uq(target)
         return result
 
     def calculate(
@@ -325,7 +390,10 @@ class MACELLPRCalculator(Calculator):
 
         if system_changes:
             self.results = {}
+            self._cached_dual_payload = {"info": {}, "arrays": {}}
             self._cached_uq_payload = None
+        elif self._cached_dual_payload is None:
+            self._cached_dual_payload = {"info": {}, "arrays": {}}
 
         eval_props = list(properties)
         if "forces" in eval_props and "energy" not in eval_props:
@@ -341,6 +409,7 @@ class MACELLPRCalculator(Calculator):
         work_atoms = self.atoms.copy()
 
         if missing_props:
+            raw_mace_results: dict[str, Any] = {}
             self._mace_calc.calculate(work_atoms, missing_props, all_changes)
             for prop in missing_props:
                 if (
@@ -348,8 +417,10 @@ class MACELLPRCalculator(Calculator):
                     and self._mace_calc.results[prop] is not None
                 ):
                     val = self._mace_calc.results[prop]
+                    copied = val.copy() if isinstance(val, np.ndarray) else val
+                    raw_mace_results[prop] = copied
                     self.results[prop] = (
-                        val.copy() if isinstance(val, np.ndarray) else val
+                        copied.copy() if isinstance(copied, np.ndarray) else copied
                     )
 
             if self._dispersion_calc is not None:
@@ -364,6 +435,37 @@ class MACELLPRCalculator(Calculator):
                         self.results[prop] = (
                             self.results[prop] + self._dispersion_calc.results[prop]
                         )
+
+            if self.dispersion and self.record_raw_mace:
+                for prop in missing_props:
+                    if prop not in raw_mace_results or prop not in self.results:
+                        continue
+                    raw_val = raw_mace_results[prop]
+                    tot_val = self.results[prop]
+                    if prop == "energy":
+                        self._cached_dual_payload["info"][f"{self.prefix}energy"] = (
+                            float(raw_val)
+                        )
+                        self._cached_dual_payload["info"][f"{self.d3_prefix}energy"] = (
+                            float(tot_val)
+                        )
+                    elif prop == "forces":
+                        self._cached_dual_payload["arrays"][f"{self.prefix}forces"] = (
+                            np.asarray(raw_val).copy()
+                        )
+                        self._cached_dual_payload["arrays"][
+                            f"{self.d3_prefix}forces"
+                        ] = np.asarray(tot_val).copy()
+                    elif prop == "stress":
+                        self._cached_dual_payload["info"][f"{self.prefix}stress"] = (
+                            np.asarray(raw_val).copy()
+                        )
+                        self._cached_dual_payload["info"][f"{self.d3_prefix}stress"] = (
+                            np.asarray(tot_val).copy()
+                        )
+
+        if atoms is not None:
+            self._attach_cached_dual(atoms)
 
         if self.compute_uq and self._llpr is not None and self.uq_file is not None:
             if self._cached_uq_payload is None:

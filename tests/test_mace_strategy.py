@@ -72,6 +72,10 @@ def test_mace_model_get_calculator_with_llpr_artifact(tmp_path):
     uq_file.write_text("dummy uq", encoding="utf-8")
 
     mace = MACEModel(mlip_name=str(tmp_path / "pot_v1"), run_mode="local")
+    assert mace.d3_prefix == "MACED3_"
+    assert mace.active_prefix(dispersion=True) == "MACED3_"
+    assert mace.active_prefix(dispersion=False) == "MACE_"
+    assert mace.active_prefix(dispersion=True, record_raw_mace=False) == "MACE_"
 
     # 1. With valid .pt and compute_uq=True (both dispersion=True and dispersion=False)
     for disp in (True, False):
@@ -91,6 +95,8 @@ def test_mace_model_get_calculator_with_llpr_artifact(tmp_path):
         assert kw["uq_file"] == str(uq_file.resolve())
         assert kw["dispersion"] is disp
         assert kw["compute_uq"] is True
+        assert kw["d3_prefix"] == "MACED3_"
+        assert kw["record_raw_mace"] is True
         assert kw["atom_indices"] == slice(48, None)
         assert kw["exclude_fixed"] is False
         assert pickle.loads(pickle.dumps(recipe))[0] == MACELLPRCalculator
@@ -102,6 +108,8 @@ def test_mace_model_get_calculator_with_llpr_artifact(tmp_path):
     assert recipe_opt_disp[0] == MACELLPRCalculator
     assert recipe_opt_disp[2]["compute_uq"] is False
     assert recipe_opt_disp[2]["uq_file"] is None
+    assert recipe_opt_disp[2]["d3_prefix"] == "MACED3_"
+    assert recipe_opt_disp[2]["record_raw_mace"] is True
 
     recipe_opt_nodisp = mace.get_calculator(
         job_name="mSG_", dispersion=False, compute_uq=False

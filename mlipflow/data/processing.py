@@ -36,6 +36,7 @@ def check_maxforce_and_cleanarrays(
     mlip_prefix: str = "MACE",
     calc: str = "opt",
     max_force: float = 12.0,
+    target_prefix: str | None = None,
 ) -> list[Atoms]:
     """Remove structures with forces exceeding threshold and rename energy/force keys.
     Also acts as a strict filter to drop configurations missing energy data.
@@ -47,6 +48,10 @@ def check_maxforce_and_cleanarrays(
     op_forces_key = f"last_op__{calc_key}_forces"
     op_energy_key = f"last_op__{calc_key}_energy"
     clean_prefix = mlip_prefix.rstrip("_")
+    d3_prefix = f"{clean_prefix}D3"
+    resolved_target = (
+        target_prefix.rstrip("_") if target_prefix is not None else clean_prefix
+    )
 
     selected_configs = []
     dropped_missing_energy = 0  # Counter for missing energies
@@ -57,6 +62,8 @@ def check_maxforce_and_cleanarrays(
             forces = config.arrays["DFT_forces"]
         elif op_forces_key in config.arrays:
             forces = config.arrays[op_forces_key]
+        elif f"{d3_prefix}_forces" in config.arrays:
+            forces = config.arrays[f"{d3_prefix}_forces"]
         elif f"{clean_prefix}_forces" in config.arrays:
             forces = config.arrays[f"{clean_prefix}_forces"]
         elif "forces" in config.arrays:
@@ -70,6 +77,7 @@ def check_maxforce_and_cleanarrays(
         for key in [
             "DFT_energy",
             op_energy_key,
+            f"{d3_prefix}_energy",
             f"{clean_prefix}_energy",
             f"{mlip_prefix}energy",
             "energy",
@@ -90,13 +98,23 @@ def check_maxforce_and_cleanarrays(
             f"Dropped {dropped_missing_energy} configurations due to missing energy data."
         )
 
-    # Rename keys for downstream consistency
+    # Rename keys for downstream consistency (never clobber raw MACE_* when MACED3_* is present)
     for config in selected_configs:
         if op_forces_key in config.arrays:
-            config.arrays[f"{clean_prefix}_forces"] = config.arrays[op_forces_key]
+            dest_f = (
+                f"{d3_prefix}_forces"
+                if target_prefix is None and f"{d3_prefix}_forces" in config.arrays
+                else f"{resolved_target}_forces"
+            )
+            config.arrays[dest_f] = config.arrays[op_forces_key]
             del config.arrays[op_forces_key]
         if op_energy_key in config.info:
-            config.info[f"{clean_prefix}_energy"] = config.info[op_energy_key]
+            dest_e = (
+                f"{d3_prefix}_energy"
+                if target_prefix is None and f"{d3_prefix}_energy" in config.info
+                else f"{resolved_target}_energy"
+            )
+            config.info[dest_e] = config.info[op_energy_key]
             del config.info[op_energy_key]
 
     if out_file is not None:
@@ -119,12 +137,22 @@ def _rename_configset_tags(at, old_tag, new_tag, tag_type="info") -> Atoms:
     return at
 
 
-def update_configset_tag(in_config, out_file, tag_dict, tag_type) -> None:
-    """Update tags in a wfl.configset ConfigSet object using wfl.map-function."""
+def update_configset_tag(
+    in_config,
+    out_file,
+    tag_dict,
+    tag_type,
+    drop_keys: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Update (rename and/or drop) tags in a wfl.configset ConfigSet via ``wfl.map``."""
 
-    def _apply_renames(at, tags, t_type):
+    def _apply_renames(at, tags, t_type, drops):
         for old, new in tags.items():
             _rename_configset_tags(at, old, new, t_type)
+        if drops:
+            target = at.arrays if t_type == "array" else at.info
+            for key in drops:
+                target.pop(key, None)
         return at
 
     # Create temp file to avoid overwriting input if in_config matches out_file
@@ -137,7 +165,7 @@ def update_configset_tag(in_config, out_file, tag_dict, tag_type) -> None:
             inputs=ConfigSet(in_config),
             outputs=OutputSpec(tmp_path, overwrite=True),
             map_func=_apply_renames,
-            args=[tag_dict, tag_type],
+            args=[tag_dict, tag_type, list(drop_keys) if drop_keys else []],
         )
         Path(tmp_path).replace(out_file)
     except Exception:

@@ -9,15 +9,18 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
 import torch
-from ase.calculators.mixing import SumCalculator
 from mace.calculators import MACECalculator
-from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 from typing_extensions import NotRequired
 from wfl.configset import ConfigSet, OutputSpec
 from wfl.map import map as wfl_map
 
+from mlipflow.adapters.wflio import MACELLPRCalculator
 from mlipflow.core.neb_pairing import create_neb_pairs
-from mlipflow.core.single_point import run_chunked_qe_sp, run_single_point
+from mlipflow.core.single_point import (
+    resolve_calculator_output_prefix,
+    run_chunked_qe_sp,
+    run_single_point,
+)
 from mlipflow.data import clean_up, setup_logging
 from mlipflow.data.labeller import relabel_configs
 from mlipflow.data.llpr import (
@@ -102,7 +105,8 @@ class EnsembleState(TypedDict):
                 - 'n_optimal': optimal number of configs (optional)
                 - 'n_max': max configs for optimal N search (optional)
             - 'llpr_calibration': kwargs for post-fit PerElementLLPR calibration
-                - 'dispersion': whether to wrap MACE with TorchDFTD3Calculator (default: mlip_sp.dispersion or True)
+                - 'dispersion': whether to evaluate MACE with D3 dispersion during calibration
+                  (default: dft_scf.dftd3 or False, matching dispersion-free DFT)
                 - 'dtype': calculator dtype (default: mlip_sp.dtype or 'float32')
                 - 'device': PyTorch device (default: uncertainty_selection.device or 'cpu')
                 - 'atom_indices': optional active atom indices (default: uncertainty_selection.atom_indices or None)
@@ -573,19 +577,45 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
             mlip_kwargs["uq_file"] = state["uq_file"]
 
     try:
+        calc_recipe = mlip.get_calculator(
+            job_name="mSP_",
+            dispersion=dispersion,
+            num_inputs_per_queued_job=num_inputs,
+            max_time=max_time,
+            **mlip_kwargs,
+        )
         run_single_point(
             in_file=configs,
             out_file=outfile,
             output_prefix=mlip.mlip_prefix,
-            calculator=mlip.get_calculator(
-                job_name="mSP_",
-                dispersion=dispersion,
-                num_inputs_per_queued_job=num_inputs,
-                max_time=max_time,
-                **mlip_kwargs,
-            ),
+            calculator=calc_recipe,
             remote_info=mlip.remote_info,
         )
+        # If dispersion=False ran via raw MACECalculator (not MACELLPRCalculator),
+        # strip any stale MACED3_* keys so downstream ranking never reads old D3 values.
+        d3_prefix = getattr(mlip, "d3_prefix", None)
+        is_llpr_calc = (
+            isinstance(calc_recipe, tuple)
+            and len(calc_recipe) >= 1
+            and calc_recipe[0] is MACELLPRCalculator
+        )
+        if not dispersion and d3_prefix and not is_llpr_calc:
+            for xyz in outfile:
+                if Path(xyz).exists() and Path(xyz).stat().st_size > 0:
+                    update_configset_tag(
+                        in_config=xyz,
+                        out_file=xyz,
+                        tag_dict={},
+                        tag_type="info",
+                        drop_keys=[f"{d3_prefix}energy", f"{d3_prefix}stress"],
+                    )
+                    update_configset_tag(
+                        in_config=xyz,
+                        out_file=xyz,
+                        tag_dict={},
+                        tag_type="array",
+                        drop_keys=[f"{d3_prefix}forces"],
+                    )
         logger.debug("MLIP calculations completed successfully")
     except Exception as e:
         logger.error(f"MLIP calculation failed: {e!s}")
@@ -745,8 +775,9 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
     cal_kwargs = calc_kwargs.get("llpr_calibration", {})
     sel_kwargs = calc_kwargs.get("uncertainty_selection", {})
     mlip_sp_kwargs = calc_kwargs.get("mlip_sp", {})
+    dft_kwargs = calc_kwargs.get("dft_scf", {})
 
-    dispersion = cal_kwargs.get("dispersion", mlip_sp_kwargs.get("dispersion", True))
+    dispersion = cal_kwargs.get("dispersion", dft_kwargs.get("dftd3", False))
     dtype = cal_kwargs.get("dtype", mlip_sp_kwargs.get("dtype", "float32"))
     device = cal_kwargs.get("device", sel_kwargs.get("device", "cpu"))
     atom_indices = cal_kwargs.get("atom_indices", sel_kwargs.get("atom_indices", None))
@@ -765,19 +796,26 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
         qchem_prefix = "DFT_"
     ref_forces_key = cal_kwargs.get("ref_forces_key", f"{qchem_prefix}forces")
 
-    mace_calc = MACECalculator(
-        model_paths=str(Path(model_file).resolve()), device=device, default_dtype=dtype
-    )
-
-    force_calc: Any = mace_calc
+    resolved_model = str(Path(model_file).resolve())
+    mace_calc: Any
+    force_calc: Any
     if dispersion:
-        dftd3_calc = TorchDFTD3Calculator(
-            damping="bj",
-            old=False,
+        # Load the MACE model once via MACELLPRCalculator (exposes get_descriptors + MACE+D3 forces)
+        mace_calc = MACELLPRCalculator(
+            model_paths=resolved_model,
+            uq_file=None,
+            dispersion=True,
+            dtype=dtype,
             device=device,
-            dtype=torch.float32 if dtype == "float32" else torch.float64,
+            compute_uq=False,
+            record_raw_mace=False,
         )
-        force_calc = SumCalculator(calcs=[mace_calc, dftd3_calc])
+        force_calc = mace_calc
+    else:
+        mace_calc = MACECalculator(
+            model_paths=resolved_model, device=device, default_dtype=dtype
+        )
+        force_calc = mace_calc
 
     llpr = PerElementLLPR(
         lambda_reg=lambda_reg,
@@ -1003,20 +1041,36 @@ def _run_structure_generation_logic(
         logger.debug(f"MLIP run settings: {mlip_kwargs}")
         logger.debug(f"StructureGen parameters: {sg_params}")
 
+        calc_recipe = mlip.get_calculator(job_name="mSG_", **mlip_kwargs)
         structure_generator.generate_new_structures(
             in_file=configs,
             out_file=output_arg,
-            calculator=mlip.get_calculator(job_name="mSG_", **mlip_kwargs),
+            calculator=calc_recipe,
             remote_info=mlip.remote_info,
         )
+        target_prefix = resolve_calculator_output_prefix(calc_recipe, mlip.mlip_prefix)
+        d3_prefix = getattr(mlip, "d3_prefix", None)
+        drop_stale_d3 = bool(d3_prefix and target_prefix == mlip.mlip_prefix)
         tag_dict = {
-            "info": {energy_key: f"{mlip.mlip_prefix}energy"},
-            "array": {force_key: f"{mlip.mlip_prefix}forces"},
+            "info": {energy_key: f"{target_prefix}energy"},
+            "array": {force_key: f"{target_prefix}forces"},
         }
+        drop_dict = (
+            {
+                "info": [f"{d3_prefix}energy", f"{d3_prefix}stress"],
+                "array": [f"{d3_prefix}forces"],
+            }
+            if drop_stale_d3
+            else {"info": None, "array": None}
+        )
         for tag_type, tags in tag_dict.items():
             for xyz in outfile:
                 update_configset_tag(
-                    in_config=xyz, out_file=xyz, tag_dict=tags, tag_type=tag_type
+                    in_config=xyz,
+                    out_file=xyz,
+                    tag_dict=tags,
+                    tag_type=tag_type,
+                    drop_keys=drop_dict[tag_type],
                 )
     except Exception as e:
         logger.error(f"Structure generation failed: {e!s}")

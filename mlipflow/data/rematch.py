@@ -260,9 +260,11 @@ def _get_energy(atoms, prefix: str) -> float:
     float
         Total energy in eV, or ``inf`` if none found.
     """
+    clean = prefix.rstrip("_")
     for key in [
+        f"{clean}D3_energy",
         f"{prefix}energy",
-        f"{prefix}_energy",
+        f"{clean}_energy",
         "energy",
         "DFT_energy",
         "last_op__md_energy",
