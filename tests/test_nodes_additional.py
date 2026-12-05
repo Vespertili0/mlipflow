@@ -10,20 +10,27 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.io import read, write
 
+from mlipflow.adapters.wflio import MACELLPRCalculator
+from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.graphflow.nodes import (
     EnsembleState,
+    analyse_neb_pathways,
     merge_configs,
+    run_convergence_check,
     run_dft_sp,
     run_dft_sp_chunked,
     run_generate_neb_pairs,
     run_mace_fit,
     run_mlip_sp,
     run_mlip_structure_generation,
+    run_post_fit_calibration,
     run_rattle_perturbation,
     run_topology_relabel,
     switch_to_neb_generation,
+    switch_to_pathmd_generation,
 )
-from mlipflow.strategies.structure_generators import MDGen, NEBGen
+from mlipflow.strategies.mlip import MACEModel
+from mlipflow.strategies.structure_generators import MDGen, NEBGen, OPTGen
 
 
 def test_merge_configs_value_error():
@@ -487,3 +494,346 @@ def test_run_mace_fit_requires_nonempty_model_file(tmp_path):
         )
     )
     assert res_ok["model_file"] == str(model_path)
+
+
+def test_structure_generation_compute_uq_defaults(tmp_path):
+    """Verify OPTGen/NEBGen default to compute_uq=False (overridable) and MDGen defaults to True."""
+    src_xyz = Path(__file__).resolve().parent / "data" / "test_data.xyz"
+    in_file = tmp_path / "in.xyz"
+    write(in_file, read(src_xyz, ":1"))
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        for step_idx, (gen_strat, mlip_gen_kw, expected_compute_uq) in enumerate(
+            [
+                (OPTGen(params={"steps": 1}), {}, False),
+                (NEBGen(params={"steps": 1}), {}, False),
+                (OPTGen(params={"steps": 1}), {"compute_uq": True}, True),
+                (MDGen(uncertainty_thrs=10.0, params={"steps": 1}), {}, True),
+            ],
+            start=1,
+        ):
+            mlip = MACEModel(mlip_name="pot_v0", run_mode="local")
+            captured_kw: dict = {}
+
+            def _spy_get_calc(job_name, _captured=captured_kw, **kw):
+                _captured.clear()
+                _captured.update(kw)
+                return ("dummy_calc", [], {})
+
+            mlip.get_calculator = MagicMock(side_effect=_spy_get_calc)
+            gen_strat.generate_new_structures = MagicMock(
+                side_effect=lambda in_file, out_file, **_kw: write(
+                    out_file[0] if isinstance(out_file, list) else out_file,
+                    read(in_file[0] if isinstance(in_file, list) else in_file, ":"),
+                )
+            )
+
+            state = EnsembleState(
+                configs=[str(in_file)],
+                iteration=1,
+                step_counter=step_idx,
+                mlip_strategy=mlip,
+                structure_gen_strategy=gen_strat,
+                uq_file="pot_v0_llpr.pt",
+                calculation_kwargs={
+                    "mlip_gen": mlip_gen_kw,
+                    "uncertainty_selection": {
+                        "atom_indices": slice(48, None),
+                        "exclude_fixed": False,
+                    },
+                },
+            )
+            run_mlip_structure_generation(state)
+            assert captured_kw["compute_uq"] is expected_compute_uq
+            if expected_compute_uq:
+                assert captured_kw["uq_file"] == "pot_v0_llpr.pt"
+                assert captured_kw["atom_indices"] == slice(48, None)
+                assert captured_kw["exclude_fixed"] is False
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_convergence_check_skips_missing_model_and_evaluates_metrics(
+    tmp_path, caplog
+):
+    """Verify run_convergence_check skips on missing model_file (retry-safe) and evaluates metrics otherwise."""
+    metrics = {
+        6: {"n_atoms": 40, "mae": 0.05, "p90": 0.09, "max_err": 0.14},
+        29: {"n_atoms": 120, "mae": 0.02, "p90": 0.04, "max_err": 0.08},
+    }
+
+    # 1. Missing model_file with require_model_file=True -> skips without setting converged
+    state_missing = EnsembleState(
+        configs=["train.xyz"],
+        iteration=1,
+        element_metrics=metrics,
+        calculation_kwargs={"convergence": {"max_element_mae": 0.08}},
+    )
+    out_skip = run_convergence_check(state_missing)
+    assert "converged" not in out_skip
+    assert "convergence_report" not in out_skip
+
+    # 2. Existing non-empty model_file -> evaluates and logs table
+    model_file = tmp_path / "pot_v1.model"
+    model_file.write_text("weights", encoding="utf-8")
+    state_pass = EnsembleState(
+        configs=["train.xyz"],
+        iteration=1,
+        model_file=str(model_file),
+        element_metrics=metrics,
+        calculation_kwargs={
+            "convergence": {"max_element_mae": 0.08, "max_element_p90": 0.10}
+        },
+    )
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        out_pass = run_convergence_check(state_pass)
+    assert out_pass["converged"] is True
+    assert out_pass["convergence_report"]["failing_elements"] == []
+    assert "CONVERGED" in "\n".join(r.message for r in caplog.records)
+
+    # 3. require_model_file=False (zero-selection shortcut) evaluates latest metrics even without model_file
+    state_zero_sel_fail = EnsembleState(
+        configs=["sel.xyz"],
+        iteration=2,
+        selected_count=0,
+        element_metrics=metrics,
+        calculation_kwargs={
+            "convergence": {"max_element_p90": {"C": 0.05, "Cu": 0.05}}
+        },
+    )
+    out_fail = run_convergence_check(state_zero_sel_fail, require_model_file=False)
+    assert out_fail["converged"] is False
+    assert out_fail["convergence_report"]["failing_elements"] == ["C"]
+
+
+def test_switch_to_pathmd_generation_forwards_uq_threshold_and_key():
+    """Verify switch_to_pathmd_generation preserves default None/MACE_max_uq_p90 and forwards configured UQ settings."""
+    # Default: uq_threshold=None, uq_key="MACE_max_uq_p90"
+    state_default = EnsembleState(configs=["in.xyz"], calculation_kwargs={})
+    res_default = switch_to_pathmd_generation(state_default)
+    strat_default = res_default["structure_gen_strategy"]
+    assert isinstance(strat_default, MDGen)
+    assert strat_default.uq_threshold is None
+    assert strat_default.uq_key == "MACE_max_uq_p90"
+
+    # Configured in initial_sampling
+    state_init = EnsembleState(
+        configs=["in.xyz"],
+        calculation_kwargs={
+            "initial_sampling": {
+                "uq_threshold": 0.25,
+                "uq_key": "MACE_max_uq",
+                "neb__structure_gen_params": {"steps": 10},
+            }
+        },
+    )
+    res_init = switch_to_pathmd_generation(state_init)
+    strat_init = res_init["structure_gen_strategy"]
+    assert isinstance(strat_init, MDGen)
+    assert strat_init.uq_threshold == 0.25
+    assert strat_init.uq_key == "MACE_max_uq"
+
+
+def test_analyse_neb_pathways_forwards_show_uq_and_force_tol_fallback(tmp_path):
+    """Verify analyse_neb_pathways forwards show_uq and falls back to uncertainty_selection.force_tol_eVA."""
+    dummy_xyz = tmp_path / "neb_path.xyz"
+    dummy_xyz.write_text("", encoding="utf-8")
+
+    mock_analyzer = MagicMock()
+    mock_analyzer.save_plots.return_value = {
+        "multiple_pathways": [],
+        "mep_pathways": [],
+        "fmax_distribution": [],
+    }
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. Default show_uq=True and force_tol_eVA fallback from uncertainty_selection
+        state_fb = EnsembleState(
+            configs=[str(dummy_xyz)],
+            iteration=1,
+            step_counter=5,
+            calculation_kwargs={
+                "uncertainty_selection": {"force_tol_eVA": 0.12},
+                "neb_analysis": {"prefixes": ("MACE", "DFT")},
+            },
+        )
+        with patch("mlipflow.core.NEBAnalysis.from_file", return_value=mock_analyzer):
+            analyse_neb_pathways(state_fb)
+        kw_fb = mock_analyzer.save_plots.call_args.kwargs
+        assert kw_fb["show_uq"] is True
+        assert kw_fb["force_tol_eVA"] == 0.12
+
+        # 2. Explicit overrides in neb_analysis take precedence
+        mock_analyzer.save_plots.reset_mock()
+        state_exp = EnsembleState(
+            configs=[str(dummy_xyz)],
+            iteration=1,
+            step_counter=6,
+            calculation_kwargs={
+                "uncertainty_selection": {"force_tol_eVA": 0.12},
+                "neb_analysis": {"show_uq": False, "force_tol_eVA": 0.08},
+            },
+        )
+        with patch("mlipflow.core.NEBAnalysis.from_file", return_value=mock_analyzer):
+            analyse_neb_pathways(state_exp)
+        kw_exp = mock_analyzer.save_plots.call_args.kwargs
+        assert kw_exp["show_uq"] is False
+        assert kw_exp["force_tol_eVA"] == 0.08
+    finally:
+        os.chdir(cwd)
+
+
+def test_structure_generation_dual_mace_d3_tags_and_stale_d3_cleanup(tmp_path):
+    """Verify OPTGen with dispersion=True renames last_op__* to MACED3_* preserving MACE_*, while dispersion=False strips stale MACED3_*."""
+    in_at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    in_file = tmp_path / "in.xyz"
+    write(in_file, [in_at])
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. dispersion=True -> MACELLPRCalculator recipe -> last_op__* renamed to MACED3_*, raw MACE_* preserved
+        mlip_d3 = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+        gen_d3 = OPTGen(params={"steps": 1})
+
+        def _fake_opt_d3(in_file, out_file, **_kw):
+            at = read(in_file[0] if isinstance(in_file, list) else in_file)
+            at.info["MACE_energy"] = -10.0
+            at.arrays["MACE_forces"] = np.full((2, 3), 0.5)
+            at.info["last_op__optimize_energy"] = -10.6
+            at.arrays["last_op__optimize_forces"] = np.full((2, 3), 0.8)
+            write(out_file[0] if isinstance(out_file, list) else out_file, [at])
+
+        gen_d3.generate_new_structures = MagicMock(side_effect=_fake_opt_d3)
+        state_d3 = EnsembleState(
+            configs=[str(in_file)],
+            iteration=1,
+            step_counter=1,
+            mlip_strategy=mlip_d3,
+            structure_gen_strategy=gen_d3,
+            calculation_kwargs={"mlip_gen": {"dispersion": True}},
+        )
+        res_d3 = run_mlip_structure_generation(state_d3)
+        out_d3 = read(res_d3["configs"][0])
+        assert out_d3.info["MACE_energy"] == pytest.approx(-10.0)
+        assert out_d3.info["MACED3_energy"] == pytest.approx(-10.6)
+        assert "last_op__optimize_energy" not in out_d3.info
+        np.testing.assert_allclose(out_d3.arrays["MACE_forces"], 0.5)
+        np.testing.assert_allclose(out_d3.arrays["MACED3_forces"], 0.8)
+
+        # 2. dispersion=False -> raw MACECalculator recipe -> last_op__* renamed to MACE_* AND stale MACED3_* stripped
+        mlip_nod3 = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+        gen_nod3 = OPTGen(params={"steps": 1})
+
+        def _fake_opt_nod3(in_file, out_file, **_kw):
+            at = read(in_file[0] if isinstance(in_file, list) else in_file)
+            at.info["MACED3_energy"] = -999.0
+            at.arrays["MACED3_forces"] = np.full((2, 3), 9.0)
+            at.info["last_op__optimize_energy"] = -10.1
+            at.arrays["last_op__optimize_forces"] = np.full((2, 3), 0.3)
+            write(out_file[0] if isinstance(out_file, list) else out_file, [at])
+
+        gen_nod3.generate_new_structures = MagicMock(side_effect=_fake_opt_nod3)
+        state_nod3 = EnsembleState(
+            configs=[str(in_file)],
+            iteration=1,
+            step_counter=2,
+            mlip_strategy=mlip_nod3,
+            structure_gen_strategy=gen_nod3,
+            calculation_kwargs={"mlip_gen": {"dispersion": False}},
+        )
+        res_nod3 = run_mlip_structure_generation(state_nod3)
+        out_nod3 = read(res_nod3["configs"][0])
+        assert out_nod3.info["MACE_energy"] == pytest.approx(-10.1)
+        assert "MACED3_energy" not in out_nod3.info
+        assert "MACED3_forces" not in out_nod3.arrays
+        np.testing.assert_allclose(out_nod3.arrays["MACE_forces"], 0.3)
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_post_fit_calibration_dispersion_defaults_and_single_loader(tmp_path):
+    """Verify run_post_fit_calibration defaults dispersion to dft_scf.dftd3 (False) and loads a single MACELLPRCalculator when dispersion=True."""
+    model_file = tmp_path / "pot_v0.model"
+    model_file.write_text("weights", encoding="utf-8")
+    train_xyz = tmp_path / "train.xyz"
+    test_xyz = tmp_path / "test.xyz"
+    at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    at.arrays["DFT_forces"] = np.zeros((2, 3))
+    write(train_xyz, [at])
+    write(test_xyz, [at])
+
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+    captured: list[tuple[object, object]] = []
+
+    def _fake_fit(self, *args, **kwargs):
+        _ = args, kwargs
+
+    def _fake_cal(self, *args, **kwargs):
+        _ = args
+        captured.append((kwargs.get("mace_calc"), kwargs.get("force_calc")))
+        return {
+            "per_element": {
+                1: {
+                    "n_atoms": 2,
+                    "mae": 0.01,
+                    "p90": 0.02,
+                    "max_err": 0.03,
+                    "spearman": 1.0,
+                }
+            }
+        }
+
+    def _fake_save(self, path):
+        Path(path).write_text("pt", encoding="utf-8")
+
+    # 1. Default (dft_scf.dftd3 absent -> dispersion=False): uses MACECalculator, not MACELLPRCalculator
+    state_default = EnsembleState(
+        configs=[str(train_xyz)],
+        last_training_configs=[str(train_xyz)],
+        last_test_configs=[str(test_xyz)],
+        model_file=str(model_file),
+        mlip_strategy=mlip,
+        calculation_kwargs={"mlip_sp": {"dispersion": True}},
+    )
+    with (
+        patch(
+            "mlipflow.graphflow.nodes.MACECalculator", return_value="raw_mace_calc"
+        ) as mock_mace,
+        patch.object(PerElementLLPR, "fit", new=_fake_fit),
+        patch.object(PerElementLLPR, "calibrate", new=_fake_cal),
+        patch.object(PerElementLLPR, "save", new=_fake_save),
+    ):
+        run_post_fit_calibration(state_default)
+    mock_mace.assert_called_once()
+    assert captured[-1] == ("raw_mace_calc", "raw_mace_calc")
+
+    # 2. dft_scf.dftd3=True -> dispersion=True -> single MACELLPRCalculator instance for both mace_calc and force_calc
+    captured.clear()
+    state_d3 = EnsembleState(
+        configs=[str(train_xyz)],
+        last_training_configs=[str(train_xyz)],
+        last_test_configs=[str(test_xyz)],
+        model_file=str(model_file),
+        mlip_strategy=mlip,
+        calculation_kwargs={"dft_scf": {"dftd3": True}},
+    )
+    with (
+        patch("mlipflow.graphflow.nodes.MACECalculator") as mock_mace_unused,
+        patch.object(PerElementLLPR, "fit", new=_fake_fit),
+        patch.object(PerElementLLPR, "calibrate", new=_fake_cal),
+        patch.object(PerElementLLPR, "save", new=_fake_save),
+    ):
+        run_post_fit_calibration(state_d3)
+    mock_mace_unused.assert_not_called()
+    m_calc, f_calc = captured[-1]
+    assert isinstance(m_calc, MACELLPRCalculator)
+    assert m_calc is f_calc
+    assert m_calc.dispersion is True
+    assert m_calc.compute_uq is False
+    assert m_calc.record_raw_mace is False

@@ -56,7 +56,7 @@ class TestBasinCollapseValidation:
 
         state = EnsembleState(configs=["input.xyz"], mlip_strategy=mlip_mock)
 
-        with patch("mace.calculators.MACECalculator"):
+        with patch("mlipflow.graphflow.nodes.MACECalculator"):
             result = run_rematch_basin_collapse(state)
 
         assert result["configs"] == ["input.xyz"]
@@ -73,7 +73,7 @@ class TestBasinCollapseOrchestration:
     @patch("mlipflow.graphflow.nodes.OutputSpec")
     @patch("mlipflow.graphflow.nodes.resolve_step_path")
     @patch("mlipflow.data.rematch.species_chunked_louvain_clustering")
-    @patch("mace.calculators.MACECalculator")
+    @patch("mlipflow.graphflow.nodes.MACECalculator")
     @patch("mlipflow.graphflow.nodes.ConfigSet")
     def test_delegates_to_clustering(
         self,
@@ -355,6 +355,14 @@ class TestHelpers:
         at = Atoms("H", positions=[[0, 0, 0]])
         at.info["MACE_energy"] = 42.0
         assert _get_energy(at, "MACE_") == 42.0
+
+    def test_get_energy_prefers_maced3_over_mace(self):
+        """MACED3_energy should take priority over MACE_energy for basin ranking."""
+        at = Atoms("H", positions=[[0, 0, 0]])
+        at.info["MACE_energy"] = -10.0
+        at.info["MACED3_energy"] = -11.2
+        assert _get_energy(at, "MACE_") == -11.2
+        assert _get_energy(at, "MACE") == -11.2
 
     def test_get_energy_fallback_to_inf(self):
         """Missing energy should return inf."""

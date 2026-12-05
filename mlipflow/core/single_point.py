@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from ase.io import read
 from wfl.autoparallelize import AutoparaInfo
@@ -13,6 +14,41 @@ setup_logging()
 logger = logging.getLogger(__name__)
 
 
+def resolve_calculator_output_prefix(calculator: Any, default_prefix: str) -> str:
+    """Resolve the effective ``output_prefix`` for a calculator recipe or instance.
+
+    Uses a duck-typed protocol so ``mlipflow.core`` remains decoupled from
+    specific calculator adapters:
+
+    - For ``(cls, args, kwargs)`` recipes, invokes
+      ``cls.resolve_output_prefix_from_kwargs(default_prefix, **kwargs)`` if present.
+    - For live calculator instances, invokes
+      ``calculator.resolve_output_prefix(default_prefix)`` if present.
+    - Otherwise returns ``default_prefix`` unchanged.
+
+    Parameters
+    ----------
+    calculator : tuple or Calculator
+        Pickle-safe ``(cls, args, kwargs)`` recipe or live ASE calculator instance.
+    default_prefix : str
+        Caller-requested output prefix (e.g. ``"MACE_"``).
+
+    Returns
+    -------
+    str
+        Effective output prefix to pass to ``wfl`` result serialization.
+    """
+    if isinstance(calculator, tuple) and len(calculator) >= 3:
+        calc_cls, calc_kwargs = calculator[0], calculator[2]
+        resolver = getattr(calc_cls, "resolve_output_prefix_from_kwargs", None)
+        if callable(resolver) and isinstance(calc_kwargs, dict):
+            return str(resolver(default_prefix, **calc_kwargs))
+    resolver = getattr(calculator, "resolve_output_prefix", None)
+    if callable(resolver):
+        return str(resolver(default_prefix))
+    return default_prefix
+
+
 def run_single_point(
     in_file: str,
     out_file: str,
@@ -20,17 +56,30 @@ def run_single_point(
     calculator: tuple,
     remote_info: object = None,
 ) -> None:
-    """
-    Run a single point calculation using the provided calculator.
+    """Run a single-point calculation using the provided calculator.
 
-    Args:
-        in_file (str): Input file path.
-        out_file (str): Output file path.
-        output_prefix (str): Prefix for output properties.
-        calculator (tuple): Calculator tuple (class, args, kwargs).
-        remote_info (object | None): Remote info object. Defaults to None.
-    """
+    When ``calculator`` implements the dual-recording prefix resolution protocol
+    (e.g., ``MACELLPRCalculator(dispersion=True, record_raw_mace=True)``) and
+    ``output_prefix`` matches the calculator's raw prefix (``"MACE_"``), the
+    prefix passed to ``wfl.calculators.generic.calculate`` automatically resolves
+    to ``"MACED3_"`` so ``wfl`` stores dispersion-corrected properties under
+    ``MACED3_*`` while preserving dispersion-free ``MACE_*`` attached by the
+    calculator. Custom prefixes are never rewritten.
 
+    Parameters
+    ----------
+    in_file : str
+        Input file path (or list of Atoms/paths accepted by ``ConfigSet``).
+    out_file : str
+        Output file path.
+    output_prefix : str
+        Base prefix for output properties.
+    calculator : tuple
+        Calculator recipe ``(cls, args, kwargs)`` or live calculator instance.
+    remote_info : object or None, optional
+        Remote execution info for ``wfl`` autoparallelize. Defaults to ``None``.
+    """
+    effective_prefix = resolve_calculator_output_prefix(calculator, output_prefix)
     in_config = ConfigSet(in_file)
     out_config = OutputSpec(out_file)
     if remote_info is None:
@@ -38,7 +87,7 @@ def run_single_point(
             inputs=in_config,
             outputs=out_config,
             calculator=calculator,
-            output_prefix=output_prefix,
+            output_prefix=effective_prefix,
             properties=["energy", "forces"],
         )
     else:
@@ -46,7 +95,7 @@ def run_single_point(
             inputs=in_config,
             outputs=out_config,
             calculator=calculator,
-            output_prefix=output_prefix,
+            output_prefix=effective_prefix,
             properties=["energy", "forces"],
             autopara_info=AutoparaInfo(
                 remote_info=remote_info, num_inputs_per_python_subprocess=1
