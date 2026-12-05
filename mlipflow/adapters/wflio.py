@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from pathlib import Path
@@ -200,6 +201,7 @@ class MACELLPRCalculator(Calculator):
         primary_delta: float = 0.50,
         p90_delta: float | None = 0.10,
         compute_uq: bool = True,
+        attach_d3_properties: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialise the pickle-safe ``MACELLPRCalculator``.
@@ -235,6 +237,13 @@ class MACELLPRCalculator(Calculator):
             Optional secondary miscoverage level for ``{prefix}max_uq_p90``.
         compute_uq : bool, default=True
             If True (and ``uq_file`` is provided), evaluate and attach inline LLPR UQ.
+        attach_d3_properties : bool, default=True
+            If True (default), attach ``{d3_prefix}*`` alongside ``{prefix}*`` onto
+            ``atoms``. When False, still computes and returns dispersion-corrected
+            totals via ``self.results`` and attaches raw ``{prefix}*`` (when
+            ``record_raw_mace=True``) plus UQ keys, while skipping ``{d3_prefix}*``
+            attachment so ``wfl.calculators.generic.calculate(output_prefix=d3_prefix)``
+            is the sole writer of ``{d3_prefix}*``.
         **kwargs : Any
             Additional keyword arguments forwarded to ``ase.calculators.calculator.Calculator``.
         """
@@ -254,6 +263,7 @@ class MACELLPRCalculator(Calculator):
         self.primary_delta = float(primary_delta)
         self.p90_delta = None if p90_delta is None else float(p90_delta)
         self.compute_uq = bool(compute_uq)
+        self.attach_d3_properties = bool(attach_d3_properties)
 
         self._mace_calc: MACECalculator | None = None
         self._dispersion_calc: TorchDFTD3Calculator | None = None
@@ -287,6 +297,38 @@ class MACELLPRCalculator(Calculator):
             prefix=self.prefix,
             d3_prefix=self.d3_prefix,
         )
+
+    @classmethod
+    def adapt_kwargs_for_output_prefix(
+        cls, output_prefix: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Adapt recipe kwargs so ``wfl`` owns ``{d3_prefix}*`` without collisions."""
+        updated = dict(kwargs)
+        dispersion = bool(updated.get("dispersion", True))
+        prefix = str(updated.get("prefix", "MACE_"))
+        d3_prefix = updated.get("d3_prefix")
+        resolved_d3 = (
+            str(d3_prefix) if d3_prefix is not None else f"{prefix.rstrip('_')}D3_"
+        )
+        if dispersion and output_prefix == resolved_d3:
+            updated["attach_d3_properties"] = False
+        return updated
+
+    def with_output_prefix(self, output_prefix: str) -> MACELLPRCalculator:
+        """Return a clone that skips attaching ``{d3_prefix}*`` when ``wfl`` owns it."""
+        if (
+            self.dispersion
+            and output_prefix == self.d3_prefix
+            and self.attach_d3_properties
+        ):
+            clone = copy.copy(self)
+            clone.attach_d3_properties = False
+            clone.atoms = None
+            clone.results = {}
+            clone._cached_dual_payload = None
+            clone._cached_uq_payload = None
+            return clone
+        return self
 
     def __getstate__(self) -> dict[str, Any]:
         """Drop live PyTorch/LLPR objects and cached results before pickling."""
@@ -345,9 +387,13 @@ class MACELLPRCalculator(Calculator):
         if not self.record_raw_mace or self._cached_dual_payload is None:
             return
         for key, val in self._cached_dual_payload.get("info", {}).items():
+            if not self.attach_d3_properties and key.startswith(self.d3_prefix):
+                continue
             target.info[key] = val.copy() if isinstance(val, np.ndarray) else val
         d3_forces_key = f"{self.d3_prefix}forces"
         for key, arr in self._cached_dual_payload.get("arrays", {}).items():
+            if not self.attach_d3_properties and key.startswith(self.d3_prefix):
+                continue
             # When called from get_property("energy"), skip re-inserting {d3_prefix}forces
             # so wfl's save_calc_results(prefix=d3_prefix) can call atoms.new_array cleanly.
             if prop_name is not None and prop_name != "forces" and key == d3_forces_key:
@@ -446,23 +492,26 @@ class MACELLPRCalculator(Calculator):
                         self._cached_dual_payload["info"][f"{self.prefix}energy"] = (
                             float(raw_val)
                         )
-                        self._cached_dual_payload["info"][f"{self.d3_prefix}energy"] = (
-                            float(tot_val)
-                        )
+                        if self.attach_d3_properties:
+                            self._cached_dual_payload["info"][
+                                f"{self.d3_prefix}energy"
+                            ] = float(tot_val)
                     elif prop == "forces":
                         self._cached_dual_payload["arrays"][f"{self.prefix}forces"] = (
                             np.asarray(raw_val).copy()
                         )
-                        self._cached_dual_payload["arrays"][
-                            f"{self.d3_prefix}forces"
-                        ] = np.asarray(tot_val).copy()
+                        if self.attach_d3_properties:
+                            self._cached_dual_payload["arrays"][
+                                f"{self.d3_prefix}forces"
+                            ] = np.asarray(tot_val).copy()
                     elif prop == "stress":
                         self._cached_dual_payload["info"][f"{self.prefix}stress"] = (
                             np.asarray(raw_val).copy()
                         )
-                        self._cached_dual_payload["info"][f"{self.d3_prefix}stress"] = (
-                            np.asarray(tot_val).copy()
-                        )
+                        if self.attach_d3_properties:
+                            self._cached_dual_payload["info"][
+                                f"{self.d3_prefix}stress"
+                            ] = np.asarray(tot_val).copy()
 
         if atoms is not None:
             self._attach_cached_dual(atoms)
