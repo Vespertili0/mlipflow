@@ -6,11 +6,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.io import read, write
 from mace.calculators import MACECalculator
 
 from mlipflow.data.llpr import PerElementLLPR
+from mlipflow.data.selection import select_by_uncertainty
 from mlipflow.graphflow.nodes import (
     EnsembleState,
     run_config_fps_selection,
@@ -296,3 +298,49 @@ def test_run_mlip_sp_to_uncertainty_selection_inline_prefilter(tmp_path):
         assert selected[0].info["cluster"] == "ood"
     finally:
         os.chdir(cwd)
+
+
+def test_run_config_uncertainty_selection_resolves_sel_kwargs_uq_file(tmp_path):
+    """Verify run_config_uncertainty_selection honours calculation_kwargs.uncertainty_selection.uq_file."""
+    mlip_strategy = MACEModel(mlip_name="pot_v0", run_mode="local")
+    state = EnsembleState(
+        configs=["pool.xyz"],
+        iteration=1,
+        step_counter=1,
+        mlip_strategy=mlip_strategy,
+        uq_file="state_llpr.pt",
+        calculation_kwargs={
+            "uncertainty_selection": {
+                "uq_file": "override_sel_llpr.pt",
+                "force_tol_eVA": 0.15,
+            }
+        },
+    )
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        with patch(
+            "mlipflow.graphflow.nodes.select_by_uncertainty", return_value=[Atoms("H")]
+        ) as mock_select:
+            run_config_uncertainty_selection(state)
+            assert mock_select.call_args.kwargs["uq_file"] == "override_sel_llpr.pt"
+    finally:
+        os.chdir(cwd)
+
+
+def test_select_by_uncertainty_rejects_empty_pt_with_resolved_path(tmp_path):
+    """Verify select_by_uncertainty raises FileNotFoundError for 0-byte .pt files with resolved path."""
+    empty_pt = tmp_path / "empty_llpr.pt"
+    empty_pt.write_bytes(b"")
+    mlip_strategy = MACEModel(
+        mlip_name=str(tmp_path / "pot_v0"), run_mode="local", uq_file=str(empty_pt)
+    )
+    with pytest.raises(FileNotFoundError) as exc_info:
+        select_by_uncertainty(
+            pool_file=[],
+            out_file=str(tmp_path / "out.xyz"),
+            mlip_strategy=mlip_strategy,
+        )
+    msg = str(exc_info.value)
+    assert str(empty_pt.resolve()) in msg
+    assert "empty" in msg.lower()

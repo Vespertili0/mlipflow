@@ -685,7 +685,7 @@ def select_by_uncertainty(
     Raises
     ------
     FileNotFoundError
-        If the resolved ``uq_file`` does not exist on disk.
+        If the resolved ``uq_file`` does not exist on disk or is empty.
     ValueError
         If ``element_error_metric`` is invalid.
     """
@@ -698,9 +698,12 @@ def select_by_uncertainty(
     resolved_uq = (
         uq_file if uq_file is not None else getattr(mlip_strategy, "uq_file", None)
     )
-    if resolved_uq is None or not Path(resolved_uq).exists():
+    uq_path = Path(resolved_uq) if resolved_uq is not None else None
+    if uq_path is None or not uq_path.exists() or uq_path.stat().st_size == 0:
+        resolved_abs = str(uq_path.resolve()) if uq_path is not None else None
         raise FileNotFoundError(
-            f"Calibrated LLPR artifact not found: {resolved_uq!r}. "
+            f"Calibrated LLPR artefact not found or empty: {resolved_uq!r} "
+            f"(resolved: {resolved_abs!r}, cwd: {str(Path.cwd())!r}). "
             "Run post-fit LLPR calibration before uncertainty selection."
         )
 

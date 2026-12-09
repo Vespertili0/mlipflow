@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import pickle
 from pathlib import Path
@@ -157,3 +158,33 @@ def test_gap_model_initialization():
     assert gap.mlip_name == "gap_pot.xml"
     assert gap.mlip_file == "gap_pot.xml"
     assert gap.run_mode == "local"
+
+
+def test_mace_model_get_calculator_warns_when_llpr_missing_or_empty(tmp_path, caplog):
+    """Verify get_calculator logs a warning when compute_uq=True and .pt is missing or empty."""
+    model_file = tmp_path / "pot_v0.model"
+    model_file.write_text("dummy model", encoding="utf-8")
+    mace = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+
+    # 1. Missing .pt with compute_uq=True -> warns
+    with caplog.at_level(logging.WARNING, logger="mlipflow.strategies.mlip"):
+        recipe_missing = mace.get_calculator(job_name="mSP_", compute_uq=True)
+    assert recipe_missing[2]["compute_uq"] is False
+    assert any("pot_v0_llpr.pt" in rec.message for rec in caplog.records)
+
+    # 2. Empty (0-byte) .pt with compute_uq=True -> warns
+    caplog.clear()
+    empty_pt = tmp_path / "pot_v0_llpr.pt"
+    empty_pt.write_bytes(b"")
+    with caplog.at_level(logging.WARNING, logger="mlipflow.strategies.mlip"):
+        recipe_empty = mace.get_calculator(job_name="mSP_", compute_uq=True)
+    assert recipe_empty[2]["compute_uq"] is False
+    assert any("pot_v0_llpr.pt" in rec.message for rec in caplog.records)
+
+    # 3. Missing .pt with compute_uq=False -> does not warn
+    caplog.clear()
+    empty_pt.unlink()
+    with caplog.at_level(logging.WARNING, logger="mlipflow.strategies.mlip"):
+        recipe_disabled = mace.get_calculator(job_name="mSG_", compute_uq=False)
+    assert recipe_disabled[2]["compute_uq"] is False
+    assert caplog.records == []

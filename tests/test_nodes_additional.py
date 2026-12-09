@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,7 @@ from mlipflow.graphflow.nodes import (
     run_topology_relabel,
     switch_to_neb_generation,
     switch_to_pathmd_generation,
+    validate_llpr_artefact,
 )
 from mlipflow.strategies.mlip import MACEModel
 from mlipflow.strategies.structure_generators import MDGen, NEBGen, OPTGen
@@ -837,3 +839,117 @@ def test_run_post_fit_calibration_dispersion_defaults_and_single_loader(tmp_path
     assert m_calc.dispersion is True
     assert m_calc.compute_uq is False
     assert m_calc.record_raw_mace is False
+
+
+def test_run_mlip_sp_raises_on_empty_output_and_warns_on_partial(tmp_path, caplog):
+    """Verify run_mlip_sp fails fast when 0 configs are produced and warns on partial drop."""
+    in_xyz = tmp_path / "in.xyz"
+    write(in_xyz, [Atoms("H"), Atoms("H")])
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+    mlip.remote_info = None
+    mlip.get_calculator = MagicMock(return_value=("dummy_calc", [], {}))
+
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. Total failure: run_single_point writes nothing -> RuntimeError
+        state_empty = EnsembleState(
+            configs=[str(in_xyz)], iteration=1, step_counter=1, mlip_strategy=mlip
+        )
+        with (
+            patch("mlipflow.graphflow.nodes.run_single_point"),
+            pytest.raises(RuntimeError, match="0 of 2"),
+        ):
+            run_mlip_sp(state_empty)
+
+        # 2. Partial drop: 1 of 2 configs written -> logs warning and continues
+        def _partial_sp(out_file, **_kw):
+            target = out_file[0] if isinstance(out_file, list) else out_file
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            write(target, [Atoms("H")])
+
+        state_partial = EnsembleState(
+            configs=[str(in_xyz)], iteration=1, step_counter=2, mlip_strategy=mlip
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="mlipflow.graphflow.nodes"),
+            patch("mlipflow.graphflow.nodes.run_single_point", side_effect=_partial_sp),
+        ):
+            res = run_mlip_sp(state_partial)
+        assert Path(res["configs"][0]).exists()
+        assert any("1 of 2" in rec.message for rec in caplog.records)
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_post_fit_calibration_falls_back_to_mlip_strategy_model_file(tmp_path):
+    """Verify run_post_fit_calibration uses mlip_strategy.model_file when state['model_file'] is unset."""
+    model_file = tmp_path / "pot_v0.model"
+    model_file.write_text("weights", encoding="utf-8")
+    train_xyz = tmp_path / "train.xyz"
+    test_xyz = tmp_path / "test.xyz"
+    at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    at.arrays["DFT_forces"] = np.zeros((2, 3))
+    write(train_xyz, [at])
+    write(test_xyz, [at])
+
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+    state = EnsembleState(
+        configs=[str(train_xyz)], outfile=[str(test_xyz)], mlip_strategy=mlip
+    )
+    with (
+        patch("mlipflow.graphflow.nodes.MACECalculator", return_value="raw_mace"),
+        patch.object(PerElementLLPR, "fit", return_value=None),
+        patch.object(
+            PerElementLLPR,
+            "calibrate",
+            return_value={
+                "per_element": {
+                    1: {"n_atoms": 2, "mae": 0.01, "p90": 0.02, "max_err": 0.03}
+                }
+            },
+        ),
+        patch.object(
+            PerElementLLPR,
+            "save",
+            side_effect=lambda p: Path(p).write_text("pt", encoding="utf-8"),
+        ),
+    ):
+        res = run_post_fit_calibration(state)
+    assert res["uq_file"] == mlip.uq_file
+    assert Path(res["uq_file"]).exists()
+
+
+def test_validate_llpr_artefact(tmp_path):
+    """Verify validate_llpr_artefact resolves uq_file and rejects missing or 0-byte artefacts."""
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+
+    # Missing default .pt -> FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="pot_v0_llpr.pt"):
+        validate_llpr_artefact(EnsembleState(configs=["in.xyz"], mlip_strategy=mlip))
+
+    # Empty (0-byte) .pt -> FileNotFoundError
+    empty_pt = tmp_path / "empty_llpr.pt"
+    empty_pt.write_bytes(b"")
+    with pytest.raises(FileNotFoundError, match="empty_llpr.pt"):
+        validate_llpr_artefact(
+            EnsembleState(
+                configs=["in.xyz"],
+                mlip_strategy=mlip,
+                calculation_kwargs={
+                    "uncertainty_selection": {"uq_file": str(empty_pt)}
+                },
+            )
+        )
+
+    # Valid non-empty .pt via uncertainty_selection override -> succeeds and populates state['uq_file']
+    valid_pt = tmp_path / "valid_llpr.pt"
+    valid_pt.write_text("calibrated", encoding="utf-8")
+    out_state = validate_llpr_artefact(
+        EnsembleState(
+            configs=["in.xyz"],
+            mlip_strategy=mlip,
+            calculation_kwargs={"uncertainty_selection": {"uq_file": str(valid_pt)}},
+        )
+    )
+    assert out_state["uq_file"] == str(valid_pt)

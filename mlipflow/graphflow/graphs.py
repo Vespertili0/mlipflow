@@ -25,6 +25,7 @@ from mlipflow.graphflow.nodes import (
     switch_to_neb_generation,
     switch_to_opt_generation,
     switch_to_pathmd_generation,
+    validate_llpr_artefact,
 )
 
 setup_logging()
@@ -112,6 +113,7 @@ def execute_opt_neb_combination_block():
     logger.info("...Executing opt-neb combination block...")
     graph = StateGraph(EnsembleState)
 
+    graph.add_node("validate_llpr", validate_llpr_artefact)
     graph.add_node("rattle_perturb", run_rattle_perturbation)
     graph.add_node("run_optimisation", run_mlip_structure_generation)
     graph.add_node("check_config_labels", run_topology_relabel)
@@ -122,7 +124,8 @@ def execute_opt_neb_combination_block():
     graph.add_node("mlip_sp", run_mlip_sp)
     graph.add_node("select_configs", run_config_uncertainty_selection)
 
-    graph.add_edge(START, "rattle_perturb")
+    graph.add_edge(START, "validate_llpr")
+    graph.add_edge("validate_llpr", "rattle_perturb")
     graph.add_edge("rattle_perturb", "run_optimisation")
     graph.add_edge("run_optimisation", "check_config_labels")
     graph.add_edge("check_config_labels", "basin_collapse")

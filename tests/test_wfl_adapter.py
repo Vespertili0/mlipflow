@@ -19,6 +19,7 @@ from wfl.utils.parallel import construct_calculator_picklesafe
 
 from mlipflow.adapters.wflio import ForceCheck, MACELLPRCalculator, select_config
 from mlipflow.core.single_point import (
+    _adapt_calculator_for_output_prefix,
     resolve_calculator_output_prefix,
     run_single_point,
 )
@@ -605,3 +606,150 @@ def test_macellpr_calculator_real_mace_equivalence_and_single_point(tmp_path):
         out_frames[0].info["MACE_max_uq"], abs=1e-5
     )
     assert child_res["uq_model"] == uq_file.name
+
+
+def test_macellpr_attach_d3_properties_and_adapt_output_prefix(tmp_path):
+    """Verify attach_d3_properties=False and adapt_kwargs_for_output_prefix avoid MACED3_* collisions."""
+    with (
+        patch(
+            "mlipflow.adapters.wflio.MACECalculator", return_value=MagicMock()
+        ) as m_cls,
+        patch(
+            "mlipflow.adapters.wflio.TorchDFTD3Calculator", return_value=MagicMock()
+        ) as d3_cls,
+    ):
+
+        def _mace_calc(atoms, props, changes):
+            m_cls.return_value.results = {
+                "energy": -10.0,
+                "forces": np.full((len(atoms), 3), 1.0),
+                "stress": np.zeros(6),
+            }
+
+        def _d3_calc(atoms, props, changes):
+            d3_cls.return_value.results = {
+                "energy": -0.5,
+                "forces": np.full((len(atoms), 3), 0.25),
+                "stress": np.full(6, 0.1),
+            }
+
+        m_cls.return_value.calculate.side_effect = _mace_calc
+        d3_cls.return_value.calculate.side_effect = _d3_calc
+
+        calc = MACELLPRCalculator(
+            model_paths=str(tmp_path / "pot.model"),
+            uq_file=None,
+            dispersion=True,
+            compute_uq=False,
+            attach_d3_properties=False,
+        )
+        at = Atoms(
+            "CuO", positions=[[0, 0, 0], [0, 0, 1.5]], pbc=True, cell=[10, 10, 10]
+        )
+        at.calc = calc
+        assert at.get_potential_energy() == pytest.approx(-10.5)
+        np.testing.assert_allclose(at.get_forces(), 1.25)
+        assert at.info["MACE_energy"] == pytest.approx(-10.0)
+        np.testing.assert_allclose(at.arrays["MACE_forces"], 1.0)
+        assert "MACED3_energy" not in at.info
+        assert "MACED3_forces" not in at.arrays
+        assert "MACED3_stress" not in at.info
+
+        # Duck-typed recipe and instance adaptation
+        recipe = (
+            MACELLPRCalculator,
+            [],
+            {
+                "model_paths": "pot.model",
+                "dispersion": True,
+                "record_raw_mace": True,
+                "prefix": "MACE_",
+                "d3_prefix": "MACED3_",
+            },
+        )
+        adapted_recipe = _adapt_calculator_for_output_prefix(recipe, "MACED3_")
+        assert adapted_recipe[2]["attach_d3_properties"] is False
+
+        live = MACELLPRCalculator(
+            model_paths=str(tmp_path / "pot.model"), dispersion=True, compute_uq=False
+        )
+        adapted_live = _adapt_calculator_for_output_prefix(live, "MACED3_")
+        assert adapted_live is not live
+        assert adapted_live.attach_d3_properties is False
+        assert live.attach_d3_properties is True
+
+
+def test_run_single_point_overwrites_stale_maced3_and_duplicate_frames(tmp_path):
+    """Regression test: run_single_point succeeds when input frames already carry MACED3_forces."""
+    data_dir = Path(__file__).resolve().parent / "data"
+    model_path = data_dir / "mace_test.model"
+    src_xyz = data_dir / "test_data.xyz"
+    frames = [at.copy() for at in read(src_xyz, ":2")]
+
+    # Seed stale MACED3_* and MACE_* keys onto frames (including consecutive duplicates)
+    stale_frames = [frames[0].copy(), frames[0].copy(), frames[1].copy()]
+    for at in stale_frames:
+        at.info["MACED3_energy"] = -999.0
+        at.info["MACE_energy"] = -888.0
+        at.arrays["MACED3_forces"] = np.full((len(at), 3), 9.0)
+        at.arrays["MACE_forces"] = np.full((len(at), 3), 8.0)
+
+    sp_in = tmp_path / "stale_in.xyz"
+    sp_out = tmp_path / "stale_out.xyz"
+    write(sp_in, stale_frames)
+
+    mace_model = MACEModel(mlip_name=str(data_dir / "mace_test"), run_mode="local")
+    calc_recipe = mace_model.get_calculator(
+        job_name="mSP_", dispersion=True, compute_uq=False
+    )
+
+    run_single_point(
+        in_file=str(sp_in),
+        out_file=str(sp_out),
+        output_prefix=mace_model.mlip_prefix,
+        calculator=calc_recipe,
+    )
+
+    out_frames = read(sp_out, ":")
+    assert len(out_frames) == 3
+    ref_sum = SumCalculator(
+        calcs=[
+            MACECalculator(
+                model_paths=str(model_path), device="cpu", default_dtype="float32"
+            ),
+            TorchDFTD3Calculator(
+                damping="bj", old=False, device="cpu", dtype=torch.float32
+            ),
+        ]
+    )
+    probe = frames[0].copy()
+    probe.calc = ref_sum
+    expected_e = probe.get_potential_energy()
+    expected_f = probe.get_forces()
+
+    for idx in (0, 1):
+        assert out_frames[idx].info["MACED3_energy"] == pytest.approx(
+            expected_e, abs=1e-5
+        )
+        np.testing.assert_allclose(
+            out_frames[idx].arrays["MACED3_forces"], expected_f, atol=1e-5
+        )
+        assert out_frames[idx].info["MACE_energy"] != pytest.approx(-888.0)
+        assert not np.allclose(out_frames[idx].arrays["MACE_forces"], 8.0)
+
+    # Also verify 1-element list inputs/outputs matching run_mlip_sp (OutputSpec([out_file]))
+    sp_out_list = tmp_path / "stale_out_list.xyz"
+    run_single_point(
+        in_file=[str(sp_in)],
+        out_file=[str(sp_out_list)],
+        output_prefix=mace_model.mlip_prefix,
+        calculator=calc_recipe,
+    )
+    list_out_frames = read(sp_out_list, ":")
+    assert len(list_out_frames) == 3
+    assert list_out_frames[0].info["MACED3_energy"] == pytest.approx(
+        expected_e, abs=1e-5
+    )
+    np.testing.assert_allclose(
+        list_out_frames[1].arrays["MACED3_forces"], expected_f, atol=1e-5
+    )

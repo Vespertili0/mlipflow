@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.io import read, write
 from mace.calculators import MACECalculator
@@ -263,7 +264,12 @@ def test_execute_opt_neb_combination_block_rattle_and_unknown_bypass(tmp_path):
     fixed_indices = list(range(48))
     constraints = [FixAtoms(indices=fixed_indices)]
 
-    mlip_strategy = MACEModel(mlip_name="mace_test", run_mode="local")
+    dummy_uq = tmp_path / "mace_test_llpr.pt"
+    dummy_uq.write_text("calibrated llpr", encoding="utf-8")
+
+    mlip_strategy = MACEModel(
+        mlip_name="mace_test", run_mode="local", uq_file=str(dummy_uq)
+    )
     mlip_strategy.remote_info = None
     mlip_strategy.get_calculator = MagicMock(side_effect=EMTCalc().get_calculator)
 
@@ -614,3 +620,36 @@ def test_run_post_fit_calibration_raises_on_missing_datasets(tmp_path):
     )
     with pytest.raises(ValueError, match="training"):
         run_post_fit_calibration(state_no_train)
+
+
+def test_execute_opt_neb_combination_block_fails_fast_on_missing_llpr_artefact(
+    tmp_path,
+):
+    """Verify execute_opt_neb_combination_block fails at validate_llpr before rattle/OPT."""
+    in_xyz = tmp_path / "in.xyz"
+    write(in_xyz, [Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])])
+    mlip_strategy = MACEModel(mlip_name=str(tmp_path / "missing_pot"), run_mode="local")
+
+    state = EnsembleState(
+        configs=[str(in_xyz)],
+        iteration=1,
+        qchem_strategy=EMTCalc(),
+        mlip_strategy=mlip_strategy,
+        structure_gen_strategy=OPTGen(params={"steps": 1}),
+    )
+
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        with (
+            patch("mlipflow.graphflow.graphs.run_rattle_perturbation") as mock_rattle,
+            patch(
+                "mlipflow.graphflow.graphs.run_mlip_structure_generation"
+            ) as mock_opt,
+        ):
+            with pytest.raises(FileNotFoundError, match="missing_pot_llpr.pt"):
+                execute_opt_neb_combination_block().invoke(state)
+            mock_rattle.assert_not_called()
+            mock_opt.assert_not_called()
+    finally:
+        os.chdir(cwd)

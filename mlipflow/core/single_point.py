@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
-from ase.io import read
 from wfl.autoparallelize import AutoparaInfo
 from wfl.calculators.generic import calculate as generic_calc
 from wfl.configset import ConfigSet, OutputSpec
@@ -49,6 +51,87 @@ def resolve_calculator_output_prefix(calculator: Any, default_prefix: str) -> st
     return default_prefix
 
 
+def _adapt_calculator_for_output_prefix(calculator: Any, output_prefix: str) -> Any:
+    """Adapt a calculator recipe or instance so it will not collide with ``wfl`` output keys."""
+    if isinstance(calculator, tuple) and len(calculator) >= 3:
+        calc_cls, calc_args, calc_kwargs = calculator[0], calculator[1], calculator[2]
+        adapter = getattr(calc_cls, "adapt_kwargs_for_output_prefix", None)
+        if callable(adapter) and isinstance(calc_kwargs, dict):
+            adapted_kwargs = adapter(output_prefix, **calc_kwargs)
+            return (calc_cls, calc_args, adapted_kwargs, *calculator[3:])
+    adapter = getattr(calculator, "with_output_prefix", None)
+    if callable(adapter):
+        return adapter(output_prefix)
+    return calculator
+
+
+def _is_file_backed_input(in_file: Any) -> bool:
+    """Return True if ``in_file`` is a path or non-empty sequence of paths."""
+    return isinstance(in_file, (str, Path)) or (
+        isinstance(in_file, (list, tuple))
+        and len(in_file) >= 1
+        and all(isinstance(p, (str, Path)) for p in in_file)
+    )
+
+
+def _strip_output_prefix_properties(
+    in_file: Any, output_prefix: str, stack: ExitStack
+) -> ConfigSet:
+    """Strip pre-existing ``output_prefix`` properties so ``wfl`` can save results cleanly."""
+    if not output_prefix:
+        return ConfigSet(in_file)
+
+    info_keys = (f"{output_prefix}energy", f"{output_prefix}stress")
+    array_keys = (f"{output_prefix}forces",)
+
+    def _has_conflicting_keys(frames: list[Any]) -> bool:
+        return any(
+            any(key in at.info for key in info_keys)
+            or any(key in at.arrays for key in array_keys)
+            for at in frames
+        )
+
+    def _clean_frame(at: Any) -> Any:
+        at_copy = at.copy()
+        for key in info_keys:
+            at_copy.info.pop(key, None)
+        for key in array_keys:
+            at_copy.arrays.pop(key, None)
+        return at_copy
+
+    is_single_path = isinstance(in_file, (str, Path))
+    is_path_seq = (
+        isinstance(in_file, (list, tuple))
+        and len(in_file) >= 1
+        and all(isinstance(p, (str, Path)) for p in in_file)
+    )
+    if is_single_path or is_path_seq:
+        paths = [in_file] if is_single_path else list(in_file)
+        file_frames = [list(ConfigSet(str(p))) for p in paths]
+        if not any(_has_conflicting_keys(frames) for frames in file_frames):
+            return ConfigSet(in_file)
+        tmp_dir = stack.enter_context(tempfile.TemporaryDirectory())
+        cleaned_paths: list[str] = []
+        for idx, frames in enumerate(file_frames):
+            cleaned_path = Path(tmp_dir) / f"cleaned_{idx}.xyz"
+            cleaned_frames = [_clean_frame(at) for at in frames]
+            if cleaned_frames:
+                OutputSpec(str(cleaned_path), overwrite=True).write(
+                    ConfigSet(cleaned_frames)
+                )
+            else:
+                cleaned_path.touch()
+            cleaned_paths.append(str(cleaned_path))
+        return (
+            ConfigSet(cleaned_paths[0]) if is_single_path else ConfigSet(cleaned_paths)
+        )
+
+    frames = list(ConfigSet(in_file))
+    if not _has_conflicting_keys(frames):
+        return ConfigSet(in_file)
+    return ConfigSet([_clean_frame(at) for at in frames])
+
+
 def run_single_point(
     in_file: str,
     out_file: str,
@@ -80,27 +163,38 @@ def run_single_point(
         Remote execution info for ``wfl`` autoparallelize. Defaults to ``None``.
     """
     effective_prefix = resolve_calculator_output_prefix(calculator, output_prefix)
-    in_config = ConfigSet(in_file)
-    out_config = OutputSpec(out_file)
-    if remote_info is None:
-        generic_calc(
-            inputs=in_config,
-            outputs=out_config,
-            calculator=calculator,
-            output_prefix=effective_prefix,
-            properties=["energy", "forces"],
-        )
+    effective_calculator = _adapt_calculator_for_output_prefix(
+        calculator, effective_prefix
+    )
+    if (
+        not _is_file_backed_input(in_file)
+        and isinstance(out_file, list)
+        and len(out_file) == 1
+    ):
+        out_config = OutputSpec(out_file[0])
     else:
-        generic_calc(
-            inputs=in_config,
-            outputs=out_config,
-            calculator=calculator,
-            output_prefix=effective_prefix,
-            properties=["energy", "forces"],
-            autopara_info=AutoparaInfo(
-                remote_info=remote_info, num_inputs_per_python_subprocess=1
-            ),
-        )
+        out_config = OutputSpec(out_file)
+    with ExitStack() as stack:
+        in_config = _strip_output_prefix_properties(in_file, effective_prefix, stack)
+        if remote_info is None:
+            generic_calc(
+                inputs=in_config,
+                outputs=out_config,
+                calculator=effective_calculator,
+                output_prefix=effective_prefix,
+                properties=["energy", "forces"],
+            )
+        else:
+            generic_calc(
+                inputs=in_config,
+                outputs=out_config,
+                calculator=effective_calculator,
+                output_prefix=effective_prefix,
+                properties=["energy", "forces"],
+                autopara_info=AutoparaInfo(
+                    remote_info=remote_info, num_inputs_per_python_subprocess=1
+                ),
+            )
 
 
 def run_chunked_qe_sp(
@@ -140,24 +234,19 @@ def run_chunked_qe_sp(
 
     logger.info(f"Preparing {len(chunk_list)} batches of {chunk_size} for DFT-SP")
 
-    # Load all configurations once if we are passed a list of files
-    all_atoms_list = None
-    if isinstance(in_file, list):
-        all_atoms_list = list(ConfigSet(in_file))
+    # Load all configurations once via ConfigSet
+    all_atoms_list = list(ConfigSet(in_file))
 
     # run single point calculations on each chunk
     for n, chunk in enumerate(chunk_list):
-        if all_atoms_list is not None:
-            if ":" in chunk:
-                parts = chunk.split(":")
-                start = int(parts[0]) if parts[0] else None
-                end = int(parts[1]) if len(parts) > 1 and parts[1] else None
-                step = int(parts[2]) if len(parts) > 2 and parts[2] else None
-                atoms = all_atoms_list[slice(start, end, step)]
-            else:
-                atoms = [all_atoms_list[int(chunk)]]
+        if ":" in chunk:
+            parts = chunk.split(":")
+            start = int(parts[0]) if parts[0] else None
+            end = int(parts[1]) if len(parts) > 1 and parts[1] else None
+            step = int(parts[2]) if len(parts) > 2 and parts[2] else None
+            atoms = all_atoms_list[slice(start, end, step)]
         else:
-            atoms = read(in_file, index=chunk)
+            atoms = [all_atoms_list[int(chunk)]]
 
         run_single_point(
             in_file=atoms,

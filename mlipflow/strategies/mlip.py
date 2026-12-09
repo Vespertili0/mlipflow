@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import numpy as np
+
+logger = logging.getLogger(__name__)
 
 #####################################################################
 
@@ -241,6 +244,20 @@ class MACEModel(MLIPStrategy):
             and Path(uq_candidate).stat().st_size > 0
         )
 
+        if compute_uq and not has_valid_uq:
+            if uq_candidate is None:
+                logger.warning(
+                    "Inline LLPR UQ requested (compute_uq=True) but no uq_file is "
+                    "configured; falling back to compute_uq=False."
+                )
+            else:
+                logger.warning(
+                    "Calibrated LLPR artefact not found or empty at %r (resolved: %s); "
+                    "falling back to compute_uq=False.",
+                    str(uq_candidate),
+                    Path(uq_candidate).resolve(),
+                )
+
         if has_valid_uq:
             return (
                 MACELLPRCalculator,
@@ -296,7 +313,7 @@ class MACEModel(MLIPStrategy):
         ref_property_prefix: str = "DFT_",
         seed: int = 123,
         restart: bool = False,
-        n_cores: int = 128,
+        n_cores: int = 64,
         max_time: str = "10:00:00",
     ) -> None:
         """

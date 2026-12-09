@@ -573,9 +573,12 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
                 mlip_kwargs[key] = sel_kwargs[key]
         if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
             mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
-        if "uq_file" not in mlip_kwargs and state.get("uq_file"):
-            mlip_kwargs["uq_file"] = state["uq_file"]
+        if "uq_file" not in mlip_kwargs:
+            resolved_uq = _resolve_uq_file(state)
+            if resolved_uq:
+                mlip_kwargs["uq_file"] = resolved_uq
 
+    n_in = len(list(ConfigSet(configs)))
     try:
         calc_recipe = mlip.get_calculator(
             job_name="mSP_",
@@ -616,9 +619,27 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
                         tag_type="array",
                         drop_keys=[f"{d3_prefix}forces"],
                     )
+        n_out = sum(
+            len(list(ConfigSet(xyz)))
+            for xyz in outfile
+            if Path(xyz).exists() and Path(xyz).stat().st_size > 0
+        )
+        if n_in > 0 and n_out == 0:
+            raise RuntimeError(
+                f"MLIP single-point produced 0 of {n_in} configurations; "
+                "all remote/local jobs failed."
+            )
+        if n_out < n_in:
+            logger.warning(
+                "MLIP single-point returned %d of %d configurations "
+                "(%d dropped by failed jobs).",
+                n_out,
+                n_in,
+                n_in - n_out,
+            )
         logger.debug("MLIP calculations completed successfully")
     except Exception as e:
-        logger.error(f"MLIP calculation failed: {e!s}")
+        logger.exception("MLIP calculation failed: %s", e)
         raise RuntimeError(f"MLIP calculation failed: {e!s}") from e
     finally:
         logger.debug("Cleaning up MLIP calculation files")
@@ -698,6 +719,33 @@ def _as_path_list(value: str | list[str] | None) -> list[str]:
     return list(value)
 
 
+def _resolve_uq_file(state: EnsembleState) -> str | None:
+    """Resolve the LLPR UQ artefact path from calculation_kwargs, state, or mlip_strategy."""
+    sel_kwargs = state.get("calculation_kwargs", {}).get("uncertainty_selection", {})
+    mlip_strategy = state.get("mlip_strategy")
+    return (
+        sel_kwargs.get("uq_file")
+        or state.get("uq_file")
+        or getattr(mlip_strategy, "uq_file", None)
+    )
+
+
+def validate_llpr_artefact(state: EnsembleState) -> EnsembleState:
+    """Validate that a non-empty calibrated LLPR ``.pt`` artefact exists before sampling."""
+    uq_file = _resolve_uq_file(state)
+    uq_path = Path(uq_file) if uq_file is not None else None
+    if uq_path is None or not uq_path.exists() or uq_path.stat().st_size == 0:
+        resolved_abs = str(uq_path.resolve()) if uq_path is not None else None
+        raise FileNotFoundError(
+            f"Calibrated LLPR artefact not found or empty: {uq_file!r} "
+            f"(resolved: {resolved_abs!r}, cwd: {str(Path.cwd())!r}). "
+            "Run post-fit LLPR calibration first, or pass 'uq_file' via "
+            "MACEModel(..., uq_file=...), state['uq_file'], or "
+            "calculation_kwargs['uncertainty_selection']['uq_file']."
+        )
+    return {**state, "uq_file": str(uq_file)}
+
+
 def run_mace_fit(state: EnsembleState) -> EnsembleState:
     configs = state["configs"]
     test_configs = state.get("outfile") or state.get("last_test_configs")
@@ -746,7 +794,9 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
     fast with ``ValueError`` if ``model_file`` exists but training or held-out
     test paths are missing.
     """
-    model_file = state.get("model_file")
+    model_file = state.get("model_file") or getattr(
+        state.get("mlip_strategy"), "model_file", None
+    )
     if (
         not model_file
         or not Path(model_file).exists()
@@ -977,8 +1027,10 @@ def _run_structure_generation_logic(
                     mlip_kwargs[key] = sel_kwargs[key]
             if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
                 mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
-            if "uq_file" not in mlip_kwargs and state.get("uq_file"):
-                mlip_kwargs["uq_file"] = state["uq_file"]
+            if "uq_file" not in mlip_kwargs:
+                resolved_uq = _resolve_uq_file(state)
+                if resolved_uq:
+                    mlip_kwargs["uq_file"] = resolved_uq
 
     # Set default structure generation parameters
     sg_params = structure_generator.params.copy()
@@ -1421,7 +1473,7 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
 
     sel_kwargs = state.get("calculation_kwargs", {}).get("uncertainty_selection", {})
     mlip_strategy = state["mlip_strategy"]
-    uq_file = state.get("uq_file") or getattr(mlip_strategy, "uq_file", None)
+    uq_file = _resolve_uq_file(state)
 
     selected = select_by_uncertainty(
         pool_file=state["configs"],
