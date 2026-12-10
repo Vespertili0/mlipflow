@@ -9,7 +9,12 @@ from wfl.autoparallelize import AutoparaInfo
 from wfl.configset import ConfigSet, OutputSpec
 from wfl.generate.neb import NEB as run_neb
 
-from mlipflow.adapters.wflio import ForceCheck
+from mlipflow.adapters.wflio import (
+    DEFAULT_P90_DELTA,
+    DEFAULT_PRIMARY_DELTA,
+    ForceCheck,
+    uq_key_to_delta_field,
+)
 from mlipflow.core.md_nvt import md as run_md
 from mlipflow.core.relaxation_fire import optimise
 from mlipflow.data.llpr import PerElementLLPR
@@ -38,13 +43,14 @@ def _validate_md_uq_bound(calculator, uq_key: str) -> None:
     calculator : tuple or object
         Calculator recipe ``(class, args, kwargs)`` as built by ``MACEModel.get_calculator``.
     uq_key : str
-        ``atoms.info`` key the abort criterion reads; keys ending in ``max_uq_p90``
-        map to ``p90_delta``, otherwise to ``primary_delta``.
+        ``atoms.info`` key the abort criterion reads; mapped to ``p90_delta`` or
+        ``primary_delta`` via :func:`uq_key_to_delta_field`.
 
     Raises
     ------
     ValueError
-        If UQ is disabled/absent, or the artefact lacks the required calibrated delta.
+        If UQ is disabled/absent, ``uq_key`` is unsupported, or the artefact lacks
+        the required calibrated delta.
     """
     if not (isinstance(calculator, tuple | list) and len(calculator) == 3):
         return
@@ -57,8 +63,12 @@ def _validate_md_uq_bound(calculator, uq_key: str) -> None:
             f"MD uncertainty stop requested (uq_key={uq_key!r}) but the calculator "
             "does not compute UQ (needs compute_uq=True and a calibrated uq_file)."
         )
-    use_p90 = uq_key.endswith("max_uq_p90")
-    delta = kwargs.get("p90_delta" if use_p90 else "primary_delta")
+    # Mirror MACELLPRCalculator defaults when keywords are omitted; an explicit
+    delta_key = uq_key_to_delta_field(uq_key)
+    default_delta = (
+        DEFAULT_P90_DELTA if delta_key == "p90_delta" else DEFAULT_PRIMARY_DELTA
+    )
+    delta = kwargs.get(delta_key, default_delta)
     if delta is None:
         raise ValueError(
             f"MD uncertainty key {uq_key!r} requires a delta that the calculator "

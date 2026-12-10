@@ -24,6 +24,37 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_PRIMARY_DELTA = 0.50
+DEFAULT_P90_DELTA = 0.10
+
+
+def uq_key_to_delta_field(uq_key: str) -> str:
+    """Map an ``atoms.info`` UQ key to the ``MACELLPRCalculator`` delta keyword that writes it.
+
+    Parameters
+    ----------
+    uq_key : str
+        Key such as ``"MACE_max_uq"`` or ``"MACE_max_uq_p90"``.
+
+    Returns
+    -------
+    str
+        ``"p90_delta"`` for ``*max_uq_p90`` keys, ``"primary_delta"`` for ``*max_uq`` keys.
+
+    Raises
+    ------
+    ValueError
+        If the key is not one the calculator writes.
+    """
+    if uq_key.endswith("max_uq_p90"):
+        return "p90_delta"
+    if uq_key.endswith("max_uq"):
+        return "primary_delta"
+    raise ValueError(
+        f"Unsupported uq_key {uq_key!r}; expected a key ending in 'max_uq' or 'max_uq_p90'."
+    )
+
+
 # NOMAD compatible, see https://nomad-lab.eu/prod/rae/gui/uploads
 _default_keep_files = ["*.out"]
 _default_properties = ["energy", "forces"]  # , "stress"
@@ -193,8 +224,8 @@ class MACELLPRCalculator(Calculator):
         prefix: str = "MACE_",
         d3_prefix: str | None = None,
         record_raw_mace: bool = True,
-        primary_delta: float = 0.50,
-        p90_delta: float | None = 0.10,
+        primary_delta: float = DEFAULT_PRIMARY_DELTA,
+        p90_delta: float | None = DEFAULT_P90_DELTA,
         compute_uq: bool = True,
         attach_d3_properties: bool = True,
         **kwargs: Any,
@@ -605,6 +636,8 @@ class ForceCheck(AbortSimBase):
             ``atoms.info`` key read for uncertainty gating when ``uq_threshold`` is set.
         """
         super().__init__(n_failed_steps)
+        if uq_threshold is not None:
+            uq_key_to_delta_field(uq_key)
         self.threshold = threshold
         self.uq_threshold = uq_threshold
         self.uq_key = uq_key

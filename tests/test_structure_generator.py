@@ -136,3 +136,53 @@ def test_validate_md_uq_bound_rejects_disabled_uq():
     recipe = (object, [], {"uq_file": None, "compute_uq": False})
     with pytest.raises(ValueError, match="does not compute UQ"):
         _validate_md_uq_bound(recipe, "MACE_max_uq_p90")
+
+
+def _stub_llpr(deltas):
+    stub = MagicMock()
+
+    def _get(delta):
+        if float(delta) not in deltas:
+            raise KeyError(delta)
+        return {}
+
+    stub.get_calibration.side_effect = _get
+    return stub
+
+
+def test_validate_md_uq_bound_applies_calculator_defaults():
+    """Verify omitted primary_delta/p90_delta fall back to 0.50 / 0.10."""
+    from unittest.mock import patch
+
+    from mlipflow.strategies.structure_generators import _validate_md_uq_bound
+
+    recipe = (object, [], {"model_paths": "m.model", "uq_file": "cal.pt"})
+    stub = _stub_llpr({0.10, 0.50})
+    with patch(
+        "mlipflow.strategies.structure_generators.PerElementLLPR.load",
+        return_value=stub,
+    ):
+        _validate_md_uq_bound(recipe, "MACE_max_uq_p90")
+        _validate_md_uq_bound(recipe, "MACE_max_uq")
+
+
+def test_validate_md_uq_bound_rejects_explicitly_disabled_p90():
+    """Verify an explicit p90_delta=None is still rejected."""
+    import pytest
+
+    from mlipflow.strategies.structure_generators import _validate_md_uq_bound
+
+    recipe = (object, [], {"uq_file": "cal.pt", "p90_delta": None})
+    with pytest.raises(ValueError, match="requires a delta"):
+        _validate_md_uq_bound(recipe, "MACE_max_uq_p90")
+
+
+def test_validate_md_uq_bound_rejects_unsupported_uq_key():
+    """Verify a key the calculator never writes fails fast."""
+    import pytest
+
+    from mlipflow.strategies.structure_generators import _validate_md_uq_bound
+
+    recipe = (object, [], {"uq_file": "cal.pt"})
+    with pytest.raises(ValueError, match="Unsupported uq_key"):
+        _validate_md_uq_bound(recipe, "MACE_max_uq_p95")

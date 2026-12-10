@@ -778,3 +778,15 @@ def test_run_single_point_overwrites_stale_maced3_and_duplicate_frames(tmp_path)
     np.testing.assert_allclose(
         list_out_frames[1].arrays["MACED3_forces"], expected_f, atol=1e-5
     )
+
+
+def test_uq_key_to_delta_field_and_force_check_key_validation():
+    """Verify key-to-delta mapping and ForceCheck rejection of unsupported UQ keys."""
+    from mlipflow.adapters.wflio import uq_key_to_delta_field
+
+    assert uq_key_to_delta_field("MACE_max_uq") == "primary_delta"
+    assert uq_key_to_delta_field("MACED3_max_uq_p90") == "p90_delta"
+    with pytest.raises(ValueError, match="Unsupported uq_key"):
+        uq_key_to_delta_field("MACE_max_uq_p95")
+    with pytest.raises(ValueError, match="Unsupported uq_key"):
+        ForceCheck(threshold=1.0, uq_threshold=0.1, uq_key="MACE_max_uq_p95")
