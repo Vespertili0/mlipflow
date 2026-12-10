@@ -372,7 +372,7 @@ def test_execute_opt_neb_combination_block_rattle_and_unknown_bypass(tmp_path):
         assert "rattle_perturb" in Path(pre_opt_files[0]).name
         pre_opt_atoms = read(pre_opt_files[0], ":")
         assert len(pre_opt_atoms) == len(initial_frames)
-        for orig, rattled in zip(initial_frames, pre_opt_atoms):
+        for orig, rattled in zip(initial_frames, pre_opt_atoms, strict=False):
             disp = np.linalg.norm(
                 rattled.get_positions() - orig.get_positions(), axis=1
             )

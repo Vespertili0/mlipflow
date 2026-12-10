@@ -228,7 +228,7 @@ class GMMLabelChecker:
             true_labels.extend([species] * num_atoms)
 
         # Count occurences of (species, comp) pairs
-        counts = Counter(zip(true_labels, preds.tolist()))
+        counts = Counter(zip(true_labels, preds.tolist(), strict=False))
 
         # For each species, find the dominant component
         species_to_comp = {}
@@ -308,7 +308,7 @@ class GMMLabelChecker:
         uncertain_configs = []
 
         for config, comp, certainty in zip(
-            self.pool_configs, struct_preds, pool_certainty_1.tolist()
+            self.pool_configs, struct_preds, pool_certainty_1.tolist(), strict=False
         ):
             # Attach certainty score
             config.info["gmm_certainty"] = certainty

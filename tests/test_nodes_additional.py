@@ -250,7 +250,7 @@ def test_run_rattle_perturbation_respects_fixatoms_and_seed(tmp_path):
         perturbed_a = read(out_a, ":")
         assert len(perturbed_a) == len(orig_atoms)
 
-        for orig, pert in zip(orig_atoms, perturbed_a):
+        for orig, pert in zip(orig_atoms, perturbed_a, strict=False):
             disp = np.linalg.norm(pert.get_positions() - orig.get_positions(), axis=1)
             # Fixed slab atoms must have exact zero displacement
             assert np.all(disp[:48] == 0.0)
@@ -264,7 +264,7 @@ def test_run_rattle_perturbation_respects_fixatoms_and_seed(tmp_path):
         out_a.unlink()
         res_a_repeat = run_rattle_perturbation(state_a)
         perturbed_repeat = read(res_a_repeat["configs"][0], ":")
-        for p1, p2 in zip(perturbed_a, perturbed_repeat):
+        for p1, p2 in zip(perturbed_a, perturbed_repeat, strict=False):
             np.testing.assert_allclose(p1.get_positions(), p2.get_positions())
 
         # Subsequent iteration uses offset seed -> distinct perturbation
@@ -309,7 +309,7 @@ def test_run_rattle_perturbation_basin_constraints_fallback(tmp_path):
         res = run_rattle_perturbation(state)
         perturbed = read(res["configs"][0], ":")
 
-        for orig, pert in zip(orig_atoms, perturbed):
+        for orig, pert in zip(orig_atoms, perturbed, strict=False):
             disp = np.linalg.norm(pert.get_positions() - orig.get_positions(), axis=1)
             assert np.all(disp[:48] == 0.0)
             assert np.all(disp[48:] > 0.0)

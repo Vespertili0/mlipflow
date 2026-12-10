@@ -197,10 +197,10 @@ def _log_config_counts(configs: Any, msg: str = "") -> None:
         if configs.items is None:
             n_configs = 0
         elif getattr(configs, "_file_loc", "") == "" and (
-            isinstance(configs.items, (str, Path))
+            isinstance(configs.items, str | Path)
             or (
                 isinstance(configs.items, list)
-                and all(isinstance(it, (str, Path)) for it in configs.items)
+                and all(isinstance(it, str | Path) for it in configs.items)
             )
         ):
             n_configs = count_configs(configs.items)
@@ -914,11 +914,24 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
     )
 
     mlip_strategy = state.get("mlip_strategy")
-    uq_file = getattr(mlip_strategy, "uq_file", None) or str(
+    strategy_uq = getattr(mlip_strategy, "uq_file", None)
+    # Save to the same destination that downstream nodes resolve, so an explicit
+    # override is refreshed after every fit instead of serving a stale calibration.
+    uq_file = _resolve_uq_file(state) or str(
         Path(model_file).with_name(f"{Path(model_file).stem}_llpr.pt")
     )
+    if strategy_uq is not None and str(strategy_uq) != str(uq_file):
+        logger.warning(
+            "LLPR calibration override %s differs from mlip_strategy.uq_file %s; "
+            "saving the new calibration to the override and keeping the strategy "
+            "path in sync.",
+            uq_file,
+            strategy_uq,
+        )
     Path(uq_file).parent.mkdir(parents=True, exist_ok=True)
     llpr.save(uq_file)
+    if mlip_strategy is not None and hasattr(mlip_strategy, "uq_file"):
+        mlip_strategy.uq_file = str(uq_file)
 
     element_metrics = cal_diag["per_element"]
     logger.info("Post-fit LLPR calibration saved to %s", uq_file)
@@ -1038,7 +1051,7 @@ def _run_structure_generation_logic(
     if hasattr(mlip, "uq_file"):
         if "compute_uq" not in mlip_kwargs:
             mlip_kwargs["compute_uq"] = not isinstance(
-                structure_generator, (OPTGen, NEBGen)
+                structure_generator, OPTGen | NEBGen
             )
         if mlip_kwargs.get("compute_uq", False):
             sel_kwargs = state.get("calculation_kwargs", {}).get(

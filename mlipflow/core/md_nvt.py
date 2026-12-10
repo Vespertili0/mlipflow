@@ -206,7 +206,7 @@ def _sample_autopara_wrappable_single(
         cur_step += 1
 
     for stage_i, (stage_kwargs, run_kwargs) in enumerate(
-        zip(all_stage_kwargs, all_run_kwargs)
+        zip(all_stage_kwargs, all_run_kwargs, strict=False)
     ):
         if verbose:
             sys.stdout.write(
@@ -329,7 +329,7 @@ autoparallelize_docstring(md, _sample_autopara_wrappable, "Atoms")
 def _get_temperature(temperature_use, temperature_tau, steps):
     if temperature_tau is None and (
         temperature_use is not None
-        and not isinstance(temperature_use, (float, int, np.floating, np.integer))
+        and not isinstance(temperature_use, float | int | np.floating | np.integer)
     ):
         raise RuntimeError(
             f"NVE (temperature_tau is None) can only accept temperature=float for initial T, got {type(temperature_use)}"

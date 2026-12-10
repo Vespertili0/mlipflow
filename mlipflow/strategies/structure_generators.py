@@ -12,6 +12,7 @@ from wfl.generate.neb import NEB as run_neb
 from mlipflow.adapters.wflio import ForceCheck
 from mlipflow.core.md_nvt import md as run_md
 from mlipflow.core.relaxation_fire import optimise
+from mlipflow.data.llpr import PerElementLLPR
 
 logger = logging.getLogger(__name__)
 #####################################################################
@@ -27,6 +28,50 @@ class StructureGenStrategy(ABC):
     @abstractmethod
     def generate_new_structures(self):
         pass
+
+
+def _validate_md_uq_bound(calculator, uq_key: str) -> None:
+    """Fail fast when an MD uncertainty stop cannot be served by the calculator.
+
+    Parameters
+    ----------
+    calculator : tuple or object
+        Calculator recipe ``(class, args, kwargs)`` as built by ``MACEModel.get_calculator``.
+    uq_key : str
+        ``atoms.info`` key the abort criterion reads; keys ending in ``max_uq_p90``
+        map to ``p90_delta``, otherwise to ``primary_delta``.
+
+    Raises
+    ------
+    ValueError
+        If UQ is disabled/absent, or the artefact lacks the required calibrated delta.
+    """
+    if not (isinstance(calculator, tuple | list) and len(calculator) == 3):
+        return
+    kwargs = calculator[2] if isinstance(calculator[2], dict) else {}
+    if "uq_file" not in kwargs and "compute_uq" not in kwargs:
+        return
+    uq_file = kwargs.get("uq_file")
+    if not kwargs.get("compute_uq", True) or uq_file is None:
+        raise ValueError(
+            f"MD uncertainty stop requested (uq_key={uq_key!r}) but the calculator "
+            "does not compute UQ (needs compute_uq=True and a calibrated uq_file)."
+        )
+    use_p90 = uq_key.endswith("max_uq_p90")
+    delta = kwargs.get("p90_delta" if use_p90 else "primary_delta")
+    if delta is None:
+        raise ValueError(
+            f"MD uncertainty key {uq_key!r} requires a delta that the calculator "
+            "does not define."
+        )
+    llpr = PerElementLLPR.load(uq_file, device="cpu")
+    try:
+        llpr.get_calibration(delta)
+    except KeyError as exc:
+        raise ValueError(
+            f"MD uncertainty key {uq_key!r} needs calibration delta={delta}, which is "
+            f"absent from {uq_file!r}. Set uq_key to a calibrated bound or recalibrate."
+        ) from exc
 
 
 # Strategy using MD as generator
@@ -79,6 +124,8 @@ class MDGen(StructureGenStrategy):
         total_inputs = len(list(in_config))
 
         # running MD
+        if self.uq_threshold is not None:
+            _validate_md_uq_bound(calculator, self.uq_key)
         abort_check = ForceCheck(
             threshold=self.uncertainty_thrs,
             n_failed_steps=self.n_failed_steps,

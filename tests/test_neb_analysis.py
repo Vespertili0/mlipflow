@@ -139,9 +139,9 @@ def test_get_force_components_too_short(single_path):
 def test_get_barrier_returns_floats(neb):
     bf, br, de = neb.get_barrier(path_index=0, prefix="MACE")
     # get_barrier returns numpy scalars from fit_raw; accept both float and np.floating
-    assert isinstance(bf, (float, np.floating))
-    assert isinstance(br, (float, np.floating))
-    assert isinstance(de, (float, np.floating))
+    assert isinstance(bf, float | np.floating)
+    assert isinstance(br, float | np.floating)
+    assert isinstance(de, float | np.floating)
 
 
 @pytest.mark.unit

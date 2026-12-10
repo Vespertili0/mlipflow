@@ -20,15 +20,23 @@ def setup_logging(
 
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    has_file_handler = any(
-        getattr(h, "_mlipflow_file_handler", False) for h in pkg_logger.handlers
+    existing_file_handlers = [
+        h for h in pkg_logger.handlers if getattr(h, "_mlipflow_file_handler", False)
+    ]
+    target_log = (
+        Path(log_file)
+        if log_file is not None
+        else Path(os.environ.get("MLIPFLOW_LOG_FILE", "LOG.log"))
     )
-    if not has_file_handler:
-        target_log = (
-            Path(log_file)
-            if log_file is not None
-            else Path(os.environ.get("MLIPFLOW_LOG_FILE", "LOG.log"))
-        )
+    if log_file is not None:
+        # An explicit request replaces handlers writing elsewhere.
+        target_abs = target_log.resolve()
+        for handler in list(existing_file_handlers):
+            if Path(getattr(handler, "baseFilename", "")).resolve() != target_abs:
+                pkg_logger.removeHandler(handler)
+                handler.close()
+                existing_file_handlers.remove(handler)
+    if not existing_file_handlers:
         file_handler = logging.FileHandler(str(target_log), mode="a")
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(formatter)

@@ -14,7 +14,7 @@ from ase.io import write
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet, OutputSpec
 
-from mlipflow.data.llpr import PerElementLLPR
+from mlipflow.data.llpr import PerElementLLPR, uq_scope_signature
 from mlipflow.data.processing import check_maxforce_and_cleanarrays
 
 if TYPE_CHECKING:
@@ -209,7 +209,9 @@ def split_configset(
     main_at = [configs[idx] for idx in main_chunk]
     side_at = [configs[idx] for idx in side_chunk]
 
-    for atoms, suffix in zip([main_at, side_at], [main_suffix, side_suffix]):
+    for atoms, suffix in zip(
+        [main_at, side_at], [main_suffix, side_suffix], strict=False
+    ):
         if isinstance(out_file, dict):
             write(out_file[suffix], atoms)
         else:
@@ -220,7 +222,7 @@ def _resolve_atomic_number(key: int | str) -> int:
     """Resolve an atomic number or chemical symbol key to an integer ``Z``."""
     if isinstance(key, bool):
         raise ValueError(f"Unknown element key {key!r}: booleans are not valid.")
-    if isinstance(key, (int, np.integer)):
+    if isinstance(key, int | np.integer):
         z = int(key)
         if z <= 0:
             raise ValueError(f"Unknown element atomic number {key!r}; must be > 0.")
@@ -550,12 +552,12 @@ def _load_pool_configs(
     """Load pool configurations as fresh ``Atoms`` copies from files, ConfigSet, or sequence."""
     if isinstance(pool_file, ConfigSet):
         return [at.copy() for at in pool_file]
-    if isinstance(pool_file, (str, Path)):
+    if isinstance(pool_file, str | Path):
         return [at.copy() for at in ConfigSet(str(pool_file))]
     pool_list = list(pool_file)
     if not pool_list:
         return []
-    if isinstance(pool_list[0], (str, Path)):
+    if isinstance(pool_list[0], str | Path):
         return [at.copy() for at in ConfigSet([str(p) for p in pool_list])]
     return [at.copy() for at in pool_list]
 
@@ -567,8 +569,16 @@ def _can_use_inline_uq(
     uq_model_key: str,
     delta: float,
     resolved_uq_name: str,
+    uq_scope_key: str | None = None,
+    atom_indices: slice | Sequence[int] | np.ndarray | None = None,
+    exclude_fixed: bool = True,
 ) -> bool:
-    """Validate whether pre-populated inline UQ scores can safely pre-filter the pool."""
+    """Validate whether pre-populated inline UQ scores can safely pre-filter the pool.
+
+    When ``uq_scope_key`` is given, each frame must carry a scope signature equal
+    to the one implied by ``atom_indices`` and ``exclude_fixed``; frames without
+    a signature or with a different one are rescored in full.
+    """
     missing_count = sum(1 for at in pool_configs if max_uq_key not in at.info)
     if missing_count > 0:
         logger.warning(
@@ -581,6 +591,18 @@ def _can_use_inline_uq(
         return False
 
     for at in pool_configs:
+        if uq_scope_key is not None:
+            expected_scope = uq_scope_signature(at, atom_indices, exclude_fixed)
+            stored_scope = at.info.get(uq_scope_key)
+            if stored_scope is None or str(stored_scope) != expected_scope:
+                logger.warning(
+                    "Inline UQ atom scope mismatch on %s (expected %r, found %r); "
+                    "falling back to full-pool scoring.",
+                    uq_scope_key,
+                    expected_scope,
+                    stored_scope,
+                )
+                return False
         if math.isnan(float(at.info[max_uq_key])):
             logger.warning(
                 "Inline UQ key %r contains NaN; falling back to full-pool descriptor extraction.",
@@ -764,6 +786,7 @@ def select_by_uncertainty(
     max_uq_key = f"{prefix}max_uq"
     uq_delta_key = f"{prefix}uq_delta"
     uq_model_key = f"{prefix}uq_model"
+    uq_scope_key = f"{prefix}uq_scope"
     resolved_uq_name = Path(resolved_uq).name
 
     cal = llpr.get_calibration(delta)
@@ -829,6 +852,7 @@ def select_by_uncertainty(
             at.info[max_uq_key] = float(struct_uq)
             at.info[uq_delta_key] = float(delta)
             at.info[uq_model_key] = resolved_uq_name
+            at.info[uq_scope_key] = uq_scope_signature(at, atom_indices, exclude_fixed)
             struct_scores.append(float(struct_uq))
             if pos % progress_interval == 0 or pos == n_total:
                 elapsed = time.monotonic() - t0
@@ -852,6 +876,9 @@ def select_by_uncertainty(
         uq_model_key=uq_model_key,
         delta=delta,
         resolved_uq_name=resolved_uq_name,
+        uq_scope_key=uq_scope_key,
+        atom_indices=atom_indices,
+        exclude_fixed=exclude_fixed,
     )
 
     all_descs: list[np.ndarray] | None = None

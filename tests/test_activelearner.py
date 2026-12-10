@@ -424,7 +424,9 @@ def test_multi_iteration_active_learning_dry_run_with_emt(tmp_path):
         assert observed_gen_states[2][4] is not None
 
         # All accumulated dft_train and dft_test files exist on disk with expected counts
-        for train_path, test_path in zip(state["training_data"], state["test_data"]):
+        for train_path, test_path in zip(
+            state["training_data"], state["test_data"], strict=False
+        ):
             assert Path(train_path).exists()
             assert Path(test_path).exists()
             assert "dft_train" in train_path

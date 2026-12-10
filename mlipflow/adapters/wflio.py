@@ -15,7 +15,7 @@ from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 from wfl.calculators.wfl_fileio_calculator import WFLFileIOCalculator
 from wfl.generate.md.abort_base import AbortSimBase
 
-from mlipflow.data.llpr import PerElementLLPR
+from mlipflow.data.llpr import PerElementLLPR, uq_scope_signature
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -395,6 +395,12 @@ class MACELLPRCalculator(Calculator):
                 continue
             target.arrays[key] = arr.copy()
 
+    def _clear_owned_uq_fields(self, target: Atoms) -> None:
+        """Remove UQ annotations owned by this calculator so moved structures keep no stale bounds."""
+        for suffix in ("max_uq", "max_uq_p90", "uq_delta", "uq_model", "uq_scope"):
+            target.info.pop(f"{self.prefix}{suffix}", None)
+        target.arrays.pop(f"{self.prefix}atom_uq", None)
+
     def _attach_cached_uq(self, target: Atoms) -> None:
         """Attach cached UQ arrays and info metadata onto ``target`` without aliasing."""
         if self._cached_uq_payload is None:
@@ -433,6 +439,8 @@ class MACELLPRCalculator(Calculator):
             self.results = {}
             self._cached_dual_payload = {"info": {}, "arrays": {}}
             self._cached_uq_payload = None
+            if atoms is not None:
+                self._clear_owned_uq_fields(atoms)
         elif self._cached_dual_payload is None:
             self._cached_dual_payload = {"info": {}, "arrays": {}}
 
@@ -542,6 +550,9 @@ class MACELLPRCalculator(Calculator):
                     info_payload[f"{self.prefix}max_uq"] = float(max_uq)
                     info_payload[f"{self.prefix}uq_delta"] = float(self.primary_delta)
                     info_payload[f"{self.prefix}uq_model"] = Path(self.uq_file).name
+                    info_payload[f"{self.prefix}uq_scope"] = uq_scope_signature(
+                        work_atoms, self.atom_indices, self.exclude_fixed
+                    )
                 elif not self._warned_missing_primary:
                     logger.warning(
                         "Primary calibration delta=%s not found in %s; skipping primary inline UQ.",
@@ -622,10 +633,17 @@ class ForceCheck(AbortSimBase):
                     "max_uq" if self.uq_key.endswith("max_uq") else "max_uq_p90"
                 )
                 uq_val = results.get(fallback_key)
-            if uq_val is not None:
-                uq_float = float(uq_val)
-                if not np.isfinite(uq_float) or uq_float > self.uq_threshold:
-                    return False
+            if uq_val is None:
+                logger.error(
+                    "MD uncertainty bound %r is missing from atoms.info and calculator "
+                    "results (available info keys: %s); rejecting configuration.",
+                    self.uq_key,
+                    sorted(k for k in at.info if "uq" in str(k)),
+                )
+                return False
+            uq_float = float(uq_val)
+            if not np.isfinite(uq_float) or uq_float > self.uq_threshold:
+                return False
 
         return True
 

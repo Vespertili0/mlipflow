@@ -51,15 +51,15 @@ def _count_xyz_frames(path: str | Path) -> int | None:
 
 def count_configs(configs: Any) -> int:
     """Count configurations in a path, path sequence, ``Atoms`` list, or ``ConfigSet``."""
-    if isinstance(configs, (str, Path)):
+    if isinstance(configs, str | Path):
         fast = _count_xyz_frames(configs)
         if fast is not None:
             return fast
         return len(list(ConfigSet(str(configs))))
-    if isinstance(configs, (list, tuple)):
+    if isinstance(configs, list | tuple):
         if not configs:
             return 0
-        if all(isinstance(item, (str, Path)) for item in configs):
+        if all(isinstance(item, str | Path) for item in configs):
             total = 0
             for item in configs:
                 fast = _count_xyz_frames(item)

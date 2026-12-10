@@ -100,7 +100,7 @@ class NEBAnalysis:
         """
         if isinstance(source, ConfigSet):
             images = list(source)
-        elif isinstance(source, (str, Path)):
+        elif isinstance(source, str | Path):
             path = Path(source)
             if not path.exists():
                 raise FileNotFoundError(
@@ -415,11 +415,11 @@ class NEBAnalysis:
             if uq_data is not None:
                 max_uq, _ = uq_data
                 for x_val, y_val, u_val in zip(
-                    forcefit.path, forcefit.energies, max_uq
+                    forcefit.path, forcefit.energies, max_uq, strict=False
                 ):
                     if np.isfinite(u_val):
                         ax.annotate(
-                            f"±{u_val:.2f}",
+                            f"δF≤{u_val:.2f} eV/Å",
                             xy=(x_val, y_val),
                             xytext=(0, 6),
                             textcoords="offset points",
@@ -650,7 +650,7 @@ class NEBAnalysis:
                         max_uq,
                         "o-",
                         color=color,
-                        label=f"{prefix} max UQ",
+                        label=f"{prefix} max force UQ",
                     )
                     if max_uq_p90 is not None:
                         ax_uq.plot(
@@ -659,7 +659,7 @@ class NEBAnalysis:
                             "--",
                             color=color,
                             alpha=0.8,
-                            label=f"{prefix} p90 UQ",
+                            label=f"{prefix} p90 force UQ",
                         )
                         valid = np.isfinite(max_uq) & np.isfinite(max_uq_p90)
                         if np.any(valid):
@@ -700,7 +700,7 @@ class NEBAnalysis:
                     )
                 ax_f.set_xlabel("")
                 ax_uq.set_xlabel("Path [Å]")
-                ax_uq.set_ylabel("LLPR UQ [eV/Å]", fontsize=10)
+                ax_uq.set_ylabel("Max force uncertainty [eV/Å]", fontsize=10)
                 ax_uq.legend(fontsize=8, loc="upper right")
                 ax_uq.grid(True, linestyle=":")
             else:

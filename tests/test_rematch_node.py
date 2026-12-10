@@ -401,7 +401,7 @@ class TestHelpers:
         ]
         # Set energies so clusters 0-1-2, 3-4, and singleton 5 all participate
         energies = [1.02, 1.00, 1.01, 2.05, 2.04, 3.00]
-        for at, e in zip(atoms_list, energies):
+        for at, e in zip(atoms_list, energies, strict=False):
             at.info["energy"] = e
 
         mock_compute_desc.return_value = (torch.ones(6, 2, 4), torch.ones(12, 4))

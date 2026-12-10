@@ -67,10 +67,10 @@ def _adapt_calculator_for_output_prefix(calculator: Any, output_prefix: str) -> 
 
 def _is_file_backed_input(in_file: Any) -> bool:
     """Return True if ``in_file`` is a path or non-empty sequence of paths."""
-    return isinstance(in_file, (str, Path)) or (
-        isinstance(in_file, (list, tuple))
+    return isinstance(in_file, str | Path) or (
+        isinstance(in_file, list | tuple)
         and len(in_file) >= 1
-        and all(isinstance(p, (str, Path)) for p in in_file)
+        and all(isinstance(p, str | Path) for p in in_file)
     )
 
 
@@ -126,11 +126,11 @@ def _strip_output_prefix_properties(
             at_copy.arrays.pop(key, None)
         return at_copy
 
-    is_single_path = isinstance(in_file, (str, Path))
+    is_single_path = isinstance(in_file, str | Path)
     is_path_seq = (
-        isinstance(in_file, (list, tuple))
+        isinstance(in_file, list | tuple)
         and len(in_file) >= 1
-        and all(isinstance(p, (str, Path)) for p in in_file)
+        and all(isinstance(p, str | Path) for p in in_file)
     )
     if is_single_path or is_path_seq:
         paths = [in_file] if is_single_path else list(in_file)
@@ -139,13 +139,13 @@ def _strip_output_prefix_properties(
             return ConfigSet(in_file)
         file_frames = [
             [] if res is False else list(ConfigSet(str(p)))
-            for p, res in zip(paths, scan_results)
+            for p, res in zip(paths, scan_results, strict=False)
         ]
         if not any(_has_conflicting_keys(frames) for frames in file_frames):
             return ConfigSet(in_file)
         tmp_dir = stack.enter_context(tempfile.TemporaryDirectory())
         cleaned_paths: list[str] = []
-        for idx, (p, frames) in enumerate(zip(paths, file_frames)):
+        for idx, (p, frames) in enumerate(zip(paths, file_frames, strict=False)):
             if scan_results[idx] is False:
                 cleaned_paths.append(str(p))
                 continue

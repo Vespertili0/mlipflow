@@ -439,7 +439,7 @@ def species_chunked_louvain_clustering(
             thermal_decay = np.exp(-de_vals / energy_tol)
             weights = (structural_weight * thermal_decay).astype(np.float64, copy=False)
             G.add_weighted_edges_from(
-                zip(rows.tolist(), cols.tolist(), weights.tolist())
+                zip(rows.tolist(), cols.tolist(), weights.tolist(), strict=False)
             )
         communities = nx.community.louvain_communities(
             G, weight="weight", resolution=resolution, seed=42

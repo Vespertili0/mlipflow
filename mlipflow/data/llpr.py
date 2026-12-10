@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import heapq
 import logging
 import math
@@ -44,9 +45,38 @@ def _cap_torch_threads(max_threads: int = 4):
 
 def _iter_configs(configs: str | Path | ConfigSet | Iterable[Atoms]) -> Iterable[Atoms]:
     """Yield ``Atoms`` from a file path, ``ConfigSet``, or iterable of ``Atoms``."""
-    if isinstance(configs, (str, Path)):
+    if isinstance(configs, str | Path):
         return ConfigSet(str(configs))
     return configs
+
+
+def uq_scope_signature(
+    atoms: Atoms,
+    atom_indices: slice | Sequence[int] | np.ndarray | None = None,
+    exclude_fixed: bool = True,
+) -> str:
+    """Return a compact signature of the atoms covered by an uncertainty bound.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms
+        Structure the bound refers to.
+    atom_indices : slice or Sequence of int or np.ndarray, optional
+        Requested atom subset; ``None`` means all atoms.
+    exclude_fixed : bool, default=True
+        Whether ``FixAtoms``-constrained atoms are excluded.
+
+    Returns
+    -------
+    str
+        ``"<n_active>:<sha1>"`` over the resolved, sorted active indices, so
+        equivalent requests (e.g. ``None`` and ``slice(None)``) compare equal.
+    """
+    idx = np.sort(
+        PerElementLLPR._get_active_indices(atoms, atom_indices, exclude_fixed)
+    ).astype(np.int64)
+    digest = hashlib.sha1(idx.tobytes()).hexdigest()[:16]
+    return f"{len(idx)}:{digest}"
 
 
 class PerElementLLPR:
@@ -1030,7 +1060,7 @@ class PerElementLLPR:
             # Apply element-specific calibration BEFORE max-pooling across active atoms
             cal_per_config = [
                 self._apply_atom_calibration(r, n, q_atom, q_atom_by_z)
-                for r, n in zip(raw_per_config, cached_nums)
+                for r, n in zip(raw_per_config, cached_nums, strict=False)
             ]
             val_atom_bounds = np.concatenate(cal_per_config)
             pre_struct_max = np.array(
