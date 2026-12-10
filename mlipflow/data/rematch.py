@@ -79,14 +79,25 @@ def _compute_batched_rematch_block(
     u = torch.ones_like(r)
     v = torch.ones_like(c)
 
-    # 5. Sinkhorn alternating projections
+    # 5. Sinkhorn alternating projections (with early stopping every 10 iters)
     K_T = K.transpose(-1, -2).contiguous()
-    for _ in range(sinkhorn_iters):
+    if sinkhorn_iters > 0:
         Kv = torch.matmul(K, v.unsqueeze(-1)).squeeze(-1)
-        u = r / (Kv + eps)
+        for it in range(sinkhorn_iters):
+            u = r / (Kv + eps)
 
-        KTu = torch.matmul(K_T, u.unsqueeze(-1)).squeeze(-1)
-        v = c / (KTu + eps)
+            KTu = torch.matmul(K_T, u.unsqueeze(-1)).squeeze(-1)
+            v = c / (KTu + eps)
+
+            if it + 1 == sinkhorn_iters:
+                break
+            Kv = torch.matmul(K, v.unsqueeze(-1)).squeeze(-1)
+            if (
+                (it + 1) % 10 == 0
+                and r.numel() > 0
+                and torch.max(torch.abs(u * Kv - r)).item() < 1e-6
+            ):
+                break
 
     # 6. Optimal transport plan → raw Frobenius inner product with S
     return (u * torch.matmul(K * S, v.unsqueeze(-1)).squeeze(-1)).sum(dim=-1)
@@ -211,23 +222,24 @@ def _compute_rematch_matrix_impl(
 
     raw = torch.zeros(B, B, dtype=dtype, device=device)
 
-    # Tile the computation when the batch exceeds block_size
+    # Tile the computation when the batch exceeds block_size (upper-triangular tiles only)
     for i_start in range(0, B, block_size):
         i_end = min(i_start + block_size, B)
         X_i = X_padded[i_start:i_end]
         m_i = mask[i_start:i_end]
 
-        for j_start in range(0, B, block_size):
+        for j_start in range(i_start, B, block_size):
             j_end = min(j_start + block_size, B)
             X_j = X_padded[j_start:j_end]
             m_j = mask[j_start:j_end]
 
-            raw[i_start:i_end, j_start:j_end] = _compute_batched_rematch_block(
-                X_i, X_j, m_i, m_j, **kernel_kwargs
-            )
+            block = _compute_batched_rematch_block(X_i, X_j, m_i, m_j, **kernel_kwargs)
+            raw[i_start:i_end, j_start:j_end] = block
+            if j_start > i_start:
+                raw[j_start:j_end, i_start:i_end] = block.transpose(0, 1)
 
-    # Enforce symmetry on the raw matrix
-    raw = 0.5 * (raw + raw.transpose(0, 1))
+    # Mirror upper triangle across diagonal tiles as well for block_size invariance
+    raw = raw.triu() + raw.triu(1).transpose(0, 1)
 
     # Symmetric normalisation: K_norm(a,b) = K_raw(a,b) / sqrt(K_raw(a,a) * K_raw(b,b))
     diag = torch.diagonal(raw, dim1=0, dim2=1)
@@ -413,22 +425,22 @@ def species_chunked_louvain_clustering(
         delta_E = np.abs(energies[:, None] - energies[None, :])
 
         # ── 2c. Two-stage topo-energetic edge weighting ───────────────
-        #  Stage 1: Threshold gate (pruning)
+        #  Stage 1: Threshold gate (pruning, upper-triangular undirected edges)
         gate = (network_threshold <= S) & (delta_E <= energy_tol)
-        np.fill_diagonal(gate, False)  # no self-loops
+        rows, cols = np.triu(gate, k=1).nonzero()
 
-        #  Stage 2: Continuous weight function on surviving edges
-        W = np.zeros((n, n), dtype=np.float64)
-        surviving = gate.nonzero()
-        if surviving[0].size > 0:
-            s_vals = S[surviving]
-            de_vals = delta_E[surviving]
+        # ── 2d. Sparse graph construction & Louvain ───────────────────
+        G = nx.Graph()
+        G.add_nodes_from(range(n))
+        if rows.size > 0:
+            s_vals = S[rows, cols]
+            de_vals = delta_E[rows, cols]
             structural_weight = (s_vals - network_threshold) / (1.0 - network_threshold)
             thermal_decay = np.exp(-de_vals / energy_tol)
-            W[surviving] = structural_weight * thermal_decay
-
-        # ── 2d. Graph construction & Louvain ──────────────────────────
-        G = nx.from_numpy_array(W)
+            weights = (structural_weight * thermal_decay).astype(np.float64, copy=False)
+            G.add_weighted_edges_from(
+                zip(rows.tolist(), cols.tolist(), weights.tolist())
+            )
         communities = nx.community.louvain_communities(
             G, weight="weight", resolution=resolution, seed=42
         )

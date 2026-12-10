@@ -1007,3 +1007,77 @@ def test_setup_logging_idempotent_and_caplog_compatible(tmp_path, caplog):
             pkg_logger.addHandler(h)
         pkg_logger.setLevel(orig_level)
         pkg_logger.propagate = orig_propagate
+
+
+def test_switch_to_generation_does_not_mutate_input_state():
+    """Verify switch_to_*_generation shallow-copies calculation_kwargs without in-place mutation."""
+    from mlipflow.graphflow.nodes import (
+        switch_to_opt_generation,
+        switch_to_pathmd_generation,
+    )
+
+    orig_calc_kwargs = {
+        "mlip_gen": {"dispersion": False, "tag": "orig"},
+        "neb__mlip_gen": {"dispersion": True, "tag": "neb"},
+        "opt__mlip_gen": {"dispersion": False, "tag": "opt"},
+    }
+    state = EnsembleState(configs=["in.xyz"], calculation_kwargs=orig_calc_kwargs)
+
+    neb_state = switch_to_neb_generation(state)
+    assert orig_calc_kwargs["mlip_gen"] == {"dispersion": False, "tag": "orig"}
+    assert neb_state["calculation_kwargs"] is not orig_calc_kwargs
+    assert neb_state["calculation_kwargs"]["mlip_gen"] == {
+        "dispersion": True,
+        "tag": "neb",
+    }
+
+    opt_state = switch_to_opt_generation(neb_state)
+    assert neb_state["calculation_kwargs"]["mlip_gen"] == {
+        "dispersion": True,
+        "tag": "neb",
+    }
+    assert opt_state["calculation_kwargs"]["mlip_gen"] == {
+        "dispersion": False,
+        "tag": "opt",
+    }
+
+    md_state = switch_to_pathmd_generation(opt_state)
+    assert opt_state["calculation_kwargs"]["mlip_gen"] == {
+        "dispersion": False,
+        "tag": "opt",
+    }
+    assert md_state["calculation_kwargs"]["mlip_gen"] == {
+        "dispersion": True,
+        "tag": "neb",
+    }
+
+
+def test_count_configs_and_xyz_header_scan(tmp_path):
+    """Verify lightweight XYZ frame counting and conflict-key header scanning."""
+    from mlipflow.core.single_point import _xyz_file_may_have_keys
+    from mlipflow.utils._helpers import count_configs
+
+    clean_xyz = tmp_path / "clean.xyz"
+    at1 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]])
+    at2 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]])
+    write(clean_xyz, [at1, at2])
+
+    assert count_configs(str(clean_xyz)) == 2
+    assert count_configs([str(clean_xyz), str(clean_xyz)]) == 4
+    assert (
+        _xyz_file_may_have_keys(
+            clean_xyz, ("MACE_energy", "MACE_stress", "MACE_forces")
+        )
+        is False
+    )
+
+    dirty_xyz = tmp_path / "dirty.xyz"
+    at2.info["MACE_energy"] = -1.23
+    write(dirty_xyz, [at1, at2])
+    assert count_configs(str(dirty_xyz)) == 2
+    assert (
+        _xyz_file_may_have_keys(
+            dirty_xyz, ("MACE_energy", "MACE_stress", "MACE_forces")
+        )
+        is True
+    )

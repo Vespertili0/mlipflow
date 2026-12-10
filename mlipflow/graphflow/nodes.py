@@ -46,7 +46,7 @@ from mlipflow.strategies.structure_generators import (
     OPTGen,
     StructureGenStrategy,
 )
-from mlipflow.utils._helpers import _as_path_list, get_fixed_atom_mask
+from mlipflow.utils._helpers import _as_path_list, count_configs, get_fixed_atom_mask
 from mlipflow.utils.path_factory import resolve_step_path
 
 if TYPE_CHECKING:
@@ -191,11 +191,24 @@ def _apply_static_constraints(at: Atoms, constraints: list[Any]) -> Atoms:
     return at
 
 
-def _log_config_counts(configs: ConfigSet, msg: str = "") -> None:
-    """Log the number of configurations in a ConfigSet."""
-    logger.debug(f"...{len(list(configs))} configurations {msg}")
-
-    return
+def _log_config_counts(configs: Any, msg: str = "") -> None:
+    """Log the number of configurations in a ConfigSet or path sequence."""
+    if isinstance(configs, ConfigSet):
+        if configs.items is None:
+            n_configs = 0
+        elif getattr(configs, "_file_loc", "") == "" and (
+            isinstance(configs.items, (str, Path))
+            or (
+                isinstance(configs.items, list)
+                and all(isinstance(it, (str, Path)) for it in configs.items)
+            )
+        ):
+            n_configs = count_configs(configs.items)
+        else:
+            n_configs = len(list(configs))
+    else:
+        n_configs = count_configs(configs)
+    logger.debug(f"...{n_configs} configurations {msg}")
 
 
 def merge_configs(state: EnsembleState) -> EnsembleState:
@@ -230,7 +243,7 @@ def merge_configs(state: EnsembleState) -> EnsembleState:
         for path in (state.get("unknown_configs") or [])
         if Path(path).exists()
         and Path(path).stat().st_size > 0
-        and len(list(ConfigSet(path))) > 0
+        and count_configs(path) > 0
     ]
     if unknown_files:
         logger.info(
@@ -586,7 +599,8 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
             if resolved_uq:
                 mlip_kwargs["uq_file"] = resolved_uq
 
-    n_in = len(list(ConfigSet(configs)))
+    n_in = count_configs(configs)
+    n_out: int | None = None
     try:
         calc_recipe = mlip.get_calculator(
             job_name="mSP_",
@@ -628,7 +642,7 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
                         drop_keys=[f"{d3_prefix}forces"],
                     )
         n_out = sum(
-            len(list(ConfigSet(xyz)))
+            count_configs(xyz)
             for xyz in outfile
             if Path(xyz).exists() and Path(xyz).stat().st_size > 0
         )
@@ -652,9 +666,12 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
     finally:
         logger.debug("Cleaning up MLIP calculation files")
         clean_up()
-        existing_outfiles = [f for f in outfile if Path(f).exists()]
-        if existing_outfiles:
-            _log_config_counts(ConfigSet(existing_outfiles), msg="after MLIP-SP")
+        if n_out is not None:
+            logger.debug("...%d configurations after MLIP-SP", n_out)
+        else:
+            existing_outfiles = [f for f in outfile if Path(f).exists()]
+            if existing_outfiles:
+                _log_config_counts(existing_outfiles, msg="after MLIP-SP")
 
     return {
         **state,
@@ -1472,9 +1489,7 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
     selected_path = Path(selected_configs)
     if selected_path.exists():
         selected_count = (
-            0
-            if selected_path.stat().st_size == 0
-            else len(list(ConfigSet(selected_configs)))
+            0 if selected_path.stat().st_size == 0 else count_configs(selected_configs)
         )
         logger.info(
             "Valid uncertainty selection output detected on disk (%d structures). Skipping execution.",

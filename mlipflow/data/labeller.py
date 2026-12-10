@@ -59,10 +59,10 @@ class GaussianCMLabeller:
         self.ref_blocks: dict[str, RefData] = {}
         for label, atoms in references.items():
             dist_mat = self._get_distance_matrix(atoms)
-            cm = self._compute_full_cm(atoms, dist_mat=dist_mat)
+            numbers = atoms.get_atomic_numbers()
             self.ref_blocks[label] = {
-                "isomer_block": self._get_isomer_block(cm),
-                "reaction_block": self._get_reaction_block(cm),
+                "isomer_block": self._compute_isomer_block(numbers, dist_mat),
+                "reaction_block": self._compute_reaction_block(numbers, dist_mat),
                 "topology": self._get_topology(atoms, dist_mat=dist_mat),
             }
 
@@ -94,26 +94,32 @@ class GaussianCMLabeller:
 
         return tuple(sorted(set(bonded_org_global_indices)))
 
-    def _compute_full_cm(
-        self, atoms: Atoms, dist_mat: np.ndarray | None = None
+    def _compute_isomer_block(
+        self, numbers: np.ndarray, dist_mat: np.ndarray
     ) -> np.ndarray:
-        numbers = atoms.get_atomic_numbers()
-        if dist_mat is None:
-            dist_mat = self._get_distance_matrix(atoms)
+        """Compute the ``(n_org, n_org)`` Coulomb sub-block directly."""
+        z_org = numbers[self.idx_org_arr]
+        d_org = dist_mat[np.ix_(self.idx_org_arr, self.idx_org_arr)]
+        block = (z_org[:, np.newaxis] * z_org[np.newaxis, :]) / d_org
+        diag_vals = 0.5 * (z_org**2.4)
+        same_idx = self.idx_org_arr[:, np.newaxis] == self.idx_org_arr[np.newaxis, :]
+        if np.any(same_idx):
+            block = np.where(same_idx, diag_vals[:, np.newaxis], block)
+        return block
 
-        z_grid = numbers[:, np.newaxis] * numbers[np.newaxis, :]
-        cm = z_grid / dist_mat
-
-        diag_vals = 0.5 * (numbers**2.4)
-        np.fill_diagonal(cm, diag_vals)
-
-        return cm
-
-    def _get_isomer_block(self, cm: np.ndarray) -> np.ndarray:
-        return cm[np.ix_(self.idx_org_arr, self.idx_org_arr)]
-
-    def _get_reaction_block(self, cm: np.ndarray) -> np.ndarray:
-        return cm[np.ix_(self.idx_org_arr, self.idx_h_arr)]
+    def _compute_reaction_block(
+        self, numbers: np.ndarray, dist_mat: np.ndarray
+    ) -> np.ndarray:
+        """Compute the ``(n_org, n_h)`` Coulomb sub-block directly."""
+        z_org = numbers[self.idx_org_arr]
+        z_h = numbers[self.idx_h_arr]
+        d_rxn = dist_mat[np.ix_(self.idx_org_arr, self.idx_h_arr)]
+        block = (z_org[:, np.newaxis] * z_h[np.newaxis, :]) / d_rxn
+        same_idx = self.idx_org_arr[:, np.newaxis] == self.idx_h_arr[np.newaxis, :]
+        if np.any(same_idx):
+            diag_vals = 0.5 * (z_org[:, np.newaxis] ** 2.4)
+            block = np.where(same_idx, diag_vals, block)
+        return block
 
     def _gaussian_similarity(
         self, block1: np.ndarray, block2: np.ndarray, denom: float
@@ -134,9 +140,10 @@ class GaussianCMLabeller:
         return sim_iso, sim_rxn
 
     def match_config(self, atoms: Atoms) -> str:
-        cm_frame = self._compute_full_cm(atoms)
-        isomer_block = self._get_isomer_block(cm_frame)
-        reaction_block = self._get_reaction_block(cm_frame)
+        dist_mat = self._get_distance_matrix(atoms)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
+        reaction_block = self._compute_reaction_block(numbers, dist_mat)
 
         current_label = atoms.info.get(self.label_key)
 
@@ -184,8 +191,8 @@ class GaussianCMLabeller:
         if not valid_refs:
             return "unknown"
 
-        cm_frame = self._compute_full_cm(atoms, dist_mat=dist_mat)
-        isomer_block = self._get_isomer_block(cm_frame)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
 
         current_label = atoms.info.get(self.label_key)
 
@@ -219,8 +226,8 @@ class GaussianCMLabeller:
         self, atoms: Atoms, use_topology: bool = False
     ) -> dict[str, Any]:
         dist_mat = self._get_distance_matrix(atoms)
-        cm_frame = self._compute_full_cm(atoms, dist_mat=dist_mat)
-        isomer_block = self._get_isomer_block(cm_frame)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
 
         results = {"similarities": {}, "probabilities": {}}
         total_sim = 0.0
@@ -242,7 +249,7 @@ class GaussianCMLabeller:
                 results["similarities"][label] = sim_iso
                 total_sim += sim_iso
         else:
-            reaction_block = self._get_reaction_block(cm_frame)
+            reaction_block = self._compute_reaction_block(numbers, dist_mat)
             for label in self.ref_blocks:
                 sim_iso, sim_rxn = self._get_similarity_to_ref(
                     isomer_block, reaction_block, label

@@ -171,3 +171,42 @@ class TestZetaPower:
         )
         assert (sim >= -1e-6).all()
         assert (sim <= 1.0 + 1e-6).all()
+
+
+class TestSymmetricTilingAndEarlyStopping:
+    """Symmetric upper-triangular tiling and Sinkhorn early stopping equivalence."""
+
+    def test_symmetric_tiling_equivalence_float32_and_float64(self, device, rng):
+        B, A, D = 8, 5, 10
+        X_f32 = torch.randn(B, A, D, generator=rng, device=device, dtype=torch.float32)
+        mask = torch.ones(B, A, dtype=torch.bool, device=device)
+
+        sim_full_32 = compute_rematch_matrix(X_f32, mask, block_size=B)
+        sim_blk_32 = compute_rematch_matrix(X_f32, mask, block_size=3)
+        torch.testing.assert_close(sim_full_32, sim_blk_32, atol=1e-6, rtol=0)
+
+        X_f64 = X_f32.to(torch.float64)
+        sim_full_64 = compute_rematch_matrix(X_f64, mask, block_size=B)
+        sim_blk_64 = compute_rematch_matrix(X_f64, mask, block_size=3)
+        torch.testing.assert_close(sim_full_64, sim_blk_64, atol=1e-12, rtol=0)
+
+    def test_sinkhorn_early_stopping_preserves_accuracy(self, device, rng):
+        from mlipflow.data.rematch import _compute_batched_rematch_block
+
+        B, A, D = 4, 4, 8
+        X = torch.randn(B, A, D, generator=rng, device=device, dtype=torch.float64)
+        X = X / X.norm(dim=-1, keepdim=True)
+        mask = torch.ones(B, A, dtype=torch.bool, device=device)
+
+        # At gamma=1.0 Sinkhorn converges well before 100 iterations
+        out_early = _compute_batched_rematch_block(
+            X, X, mask, mask, gamma=1.0, sinkhorn_iters=100
+        )
+        out_10 = _compute_batched_rematch_block(
+            X, X, mask, mask, gamma=1.0, sinkhorn_iters=10
+        )
+        out_30 = _compute_batched_rematch_block(
+            X, X, mask, mask, gamma=1.0, sinkhorn_iters=30
+        )
+        torch.testing.assert_close(out_early, out_30, atol=1e-6, rtol=0)
+        assert (out_early - out_10).abs().max().item() < 1e-5

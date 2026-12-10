@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import tempfile
 from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,32 @@ def _is_file_backed_input(in_file: Any) -> bool:
     )
 
 
+def _xyz_file_may_have_keys(path: str | Path, keys: tuple[str, ...]) -> bool | None:
+    """Return False if an extxyz file's frame headers contain none of ``keys``, True if any match, or None on fallback."""
+    p = Path(path)
+    if p.suffix.lower() not in {".xyz", ".extxyz"} or not p.exists():
+        return None
+    if p.stat().st_size == 0:
+        return False
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                n_atoms = int(stripped)
+                comment = fh.readline()
+                if not comment:
+                    return None
+                if any(key in comment for key in keys):
+                    return True
+                if sum(1 for _ in islice(fh, n_atoms)) < n_atoms:
+                    return None
+    except (ValueError, OSError):
+        return None
+    return False
+
+
 def _strip_output_prefix_properties(
     in_file: Any, output_prefix: str, stack: ExitStack
 ) -> ConfigSet:
@@ -82,6 +109,7 @@ def _strip_output_prefix_properties(
 
     info_keys = (f"{output_prefix}energy", f"{output_prefix}stress")
     array_keys = (f"{output_prefix}forces",)
+    all_keys = (*info_keys, *array_keys)
 
     def _has_conflicting_keys(frames: list[Any]) -> bool:
         return any(
@@ -106,12 +134,21 @@ def _strip_output_prefix_properties(
     )
     if is_single_path or is_path_seq:
         paths = [in_file] if is_single_path else list(in_file)
-        file_frames = [list(ConfigSet(str(p))) for p in paths]
+        scan_results = [_xyz_file_may_have_keys(p, all_keys) for p in paths]
+        if all(res is False for res in scan_results):
+            return ConfigSet(in_file)
+        file_frames = [
+            [] if res is False else list(ConfigSet(str(p)))
+            for p, res in zip(paths, scan_results)
+        ]
         if not any(_has_conflicting_keys(frames) for frames in file_frames):
             return ConfigSet(in_file)
         tmp_dir = stack.enter_context(tempfile.TemporaryDirectory())
         cleaned_paths: list[str] = []
-        for idx, frames in enumerate(file_frames):
+        for idx, (p, frames) in enumerate(zip(paths, file_frames)):
+            if scan_results[idx] is False:
+                cleaned_paths.append(str(p))
+                continue
             cleaned_path = Path(tmp_dir) / f"cleaned_{idx}.xyz"
             cleaned_frames = [_clean_frame(at) for at in frames]
             if cleaned_frames:

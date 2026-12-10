@@ -795,3 +795,103 @@ def test_select_by_uncertainty_missing_inline_uq_warns_nan_and_max_select_count(
         )
         assert len(sel_capped) == 1
         assert list(tmp_path.glob(".tmp_*.xyz")) == []
+
+
+def test_greedy_fps_1d_sims_bit_identical():
+    """Verify 1D sims_to_nearest FPS matches reference np.vstack implementation bit-for-bit."""
+    from wfl.configset import ConfigSet, OutputSpec
+
+    from mlipflow.data.selector import ConfigurationSelector
+
+    rng = np.random.default_rng(1234)
+    n_frames, dim = 40, 12
+    descs = rng.normal(size=(n_frames, dim))
+    descs /= np.linalg.norm(descs, axis=1, keepdims=True)
+
+    frames = []
+    for i, vec in enumerate(descs):
+        at = Atoms("H", positions=[[float(i), 0.0, 0.0]])
+        at.info["SOAP"] = vec
+        at.info["fid"] = i
+        frames.append(at)
+
+    def _ref_vstack_fps(seed, num, prev_descs=None, exclude_atoms=None):
+        from wfl.select.by_descriptor import prep_descs_and_exclude
+
+        ref_rng = np.random.default_rng(seed)
+        at_descs, excl = prep_descs_and_exclude(
+            ConfigSet(frames), None, "SOAP", exclude_atoms
+        )
+        max_sim = 2.0
+        dists = []
+        if prev_descs is not None and len(prev_descs) > 0:
+            sel = []
+            sims_arr = prev_descs @ at_descs
+        else:
+            p = np.ones(n_frames)
+            p[excl] = 0.0
+            p /= np.sum(p)
+            sel = [ref_rng.choice(range(n_frames), p=p)]
+            sims_arr = np.asarray([at_descs[:, sel[-1]].T @ at_descs])
+            sims_arr[:, sel[-1]] = max_sim
+            dists.append(0.0)
+        sims_arr[:, excl] = max_sim
+        while len(sel) < num:
+            sims_nearest = np.max(sims_arr, axis=0)
+            farthest = np.argmin(sims_nearest)
+            val = 1.0 - sims_nearest[farthest]
+            dists.append(np.sqrt(2.0 * val) if val > 0 else 0.0)
+            sel.append(farthest)
+            row = at_descs[:, sel[-1]].T @ at_descs
+            row[excl] = max_sim
+            sims_arr = np.vstack([sims_arr, row])
+            sims_arr[:, sel[-1]] = max_sim
+        return sel, dists
+
+    # 1. Without prev_selected_descs, with exclude_list
+    excl_idx = [2, 7, 19]
+    excl_atoms = [frames[i] for i in excl_idx]
+    ref_sel, ref_dists = _ref_vstack_fps(seed=42, num=12, exclude_atoms=excl_atoms)
+    selector = ConfigurationSelector(ConfigSet(frames), "fps_test", seed=42)
+    out_cs, got_dists = selector.greedy_fps_with_tracking(
+        selector.inputs,
+        OutputSpec(),
+        num=12,
+        at_descs_info_key="SOAP",
+        exclude_list=excl_atoms,
+        O_N_sq=False,
+    )
+    assert [at.info["fid"] for at in out_cs] == sorted(ref_sel)
+    assert got_dists == ref_dists
+
+    # Verify O_N_sq=True also matches bit-for-bit
+    selector_sq = ConfigurationSelector(ConfigSet(frames), "fps_sq", seed=42)
+    out_sq, got_dists_sq = selector_sq.greedy_fps_with_tracking(
+        selector_sq.inputs,
+        OutputSpec(),
+        num=12,
+        at_descs_info_key="SOAP",
+        exclude_list=excl_atoms,
+        O_N_sq=True,
+    )
+    assert [at.info["fid"] for at in out_sq] == sorted(ref_sel)
+    assert got_dists_sq == ref_dists
+
+    # 2. With prev_selected_descs seeded
+    prev = descs[:3].copy()
+    prev_excl = [frames[i] for i in (0, 1, 2)]
+    ref_sel_p, ref_dists_p = _ref_vstack_fps(
+        seed=99, num=10, prev_descs=prev, exclude_atoms=prev_excl
+    )
+    selector_p = ConfigurationSelector(ConfigSet(frames), "fps_prev", seed=99)
+    out_p, got_dists_p = selector_p.greedy_fps_with_tracking(
+        selector_p.inputs,
+        OutputSpec(),
+        num=10,
+        at_descs_info_key="SOAP",
+        prev_selected_descs=prev,
+        exclude_list=prev_excl,
+        O_N_sq=False,
+    )
+    assert [at.info["fid"] for at in out_p] == sorted(ref_sel_p)
+    assert got_dists_p == ref_dists_p

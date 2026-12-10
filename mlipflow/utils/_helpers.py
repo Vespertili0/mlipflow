@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import expyre
 import numpy as np
 from expyre.resources import Resources
 from wfl.autoparallelize import RemoteInfo
+from wfl.configset import ConfigSet
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -22,6 +24,49 @@ def _as_path_list(value: str | list[str] | None) -> list[str]:
     if isinstance(value, str):
         return [value]
     return list(value)
+
+
+def _count_xyz_frames(path: str | Path) -> int | None:
+    """Count frames in an extxyz/xyz file without instantiating ``Atoms`` objects."""
+    p = Path(path)
+    if p.suffix.lower() not in {".xyz", ".extxyz"} or not p.exists():
+        return None
+    if p.stat().st_size == 0:
+        return 0
+    count = 0
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                n_atoms = int(stripped)
+                if sum(1 for _ in islice(fh, n_atoms + 1)) < n_atoms + 1:
+                    return None
+                count += 1
+    except (ValueError, OSError):
+        return None
+    return count
+
+
+def count_configs(configs: Any) -> int:
+    """Count configurations in a path, path sequence, ``Atoms`` list, or ``ConfigSet``."""
+    if isinstance(configs, (str, Path)):
+        fast = _count_xyz_frames(configs)
+        if fast is not None:
+            return fast
+        return len(list(ConfigSet(str(configs))))
+    if isinstance(configs, (list, tuple)):
+        if not configs:
+            return 0
+        if all(isinstance(item, (str, Path)) for item in configs):
+            total = 0
+            for item in configs:
+                fast = _count_xyz_frames(item)
+                total += fast if fast is not None else len(list(ConfigSet(str(item))))
+            return total
+        return len(configs)
+    return len(list(ConfigSet(configs)))
 
 
 def get_fixed_atom_mask(atoms: Atoms) -> np.ndarray:
