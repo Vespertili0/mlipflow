@@ -906,3 +906,16 @@ def test_llpr_select_sequential_batch_nan_and_thread_cap_restore(caplog):
         assert torch.get_num_threads() == expected_restore
     finally:
         torch.set_num_threads(orig_threads)
+
+
+def test_uq_scope_signature_equivalence_and_difference():
+    """Verify equivalent atom requests share a signature and different ones do not."""
+    from mlipflow.data.llpr import uq_scope_signature
+
+    at = Atoms("H3", positions=np.arange(9, dtype=float).reshape(3, 3))
+    assert uq_scope_signature(at, None) == uq_scope_signature(at, slice(None))
+    assert uq_scope_signature(at, [0]) != uq_scope_signature(at, None)
+    at.set_constraint(FixAtoms(indices=[0]))
+    assert uq_scope_signature(at, None, exclude_fixed=True) != uq_scope_signature(
+        at, None, exclude_fixed=False
+    )

@@ -125,3 +125,14 @@ def test_mdgen_uq_threshold_aborts_rattled_ood_early(tmp_path):
     assert len(ood_traj) < 6
     assert "MACE_max_uq_p90" in ood_traj[0].info
     assert float(ood_traj[0].info["MACE_max_uq_p90"]) > uq_thr
+
+
+def test_validate_md_uq_bound_rejects_disabled_uq():
+    """Verify MD pre-flight fails fast when the calculator cannot provide UQ."""
+    import pytest
+
+    from mlipflow.strategies.structure_generators import _validate_md_uq_bound
+
+    recipe = (object, [], {"uq_file": None, "compute_uq": False})
+    with pytest.raises(ValueError, match="does not compute UQ"):
+        _validate_md_uq_bound(recipe, "MACE_max_uq_p90")

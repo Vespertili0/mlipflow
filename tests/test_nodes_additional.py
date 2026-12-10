@@ -921,6 +921,96 @@ def test_run_post_fit_calibration_falls_back_to_mlip_strategy_model_file(tmp_pat
     assert Path(res["uq_file"]).exists()
 
 
+def _run_post_fit_with_stubs(state):
+    with (
+        patch("mlipflow.graphflow.nodes.MACECalculator", return_value="raw_mace"),
+        patch.object(PerElementLLPR, "fit", return_value=None),
+        patch.object(
+            PerElementLLPR,
+            "calibrate",
+            return_value={
+                "per_element": {
+                    1: {"n_atoms": 2, "mae": 0.01, "p90": 0.02, "max_err": 0.03}
+                }
+            },
+        ),
+        patch.object(
+            PerElementLLPR,
+            "save",
+            side_effect=lambda p: Path(p).write_text("pt", encoding="utf-8"),
+        ),
+    ):
+        return run_post_fit_calibration(state)
+
+
+def _post_fit_inputs(tmp_path, name):
+    model_file = tmp_path / f"{name}.model"
+    model_file.write_text("weights", encoding="utf-8")
+    xyz = tmp_path / "data.xyz"
+    at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    at.arrays["DFT_forces"] = np.zeros((2, 3))
+    write(xyz, [at])
+    return xyz, MACEModel(mlip_name=str(tmp_path / name), run_mode="local")
+
+
+def test_run_post_fit_calibration_ignores_carried_forward_state_uq_file(tmp_path):
+    """Verify a new model saves to its own calibration path, not the previous iteration's."""
+    xyz, mlip = _post_fit_inputs(tmp_path, "pot_v1")
+    stale = tmp_path / "pot_v0_llpr.pt"
+    stale.write_text("old", encoding="utf-8")
+    state = EnsembleState(
+        configs=[str(xyz)], outfile=[str(xyz)], mlip_strategy=mlip, uq_file=str(stale)
+    )
+    res = _run_post_fit_with_stubs(state)
+    assert res["uq_file"] == mlip.uq_file
+    assert Path(res["uq_file"]).name == "pot_v1_llpr.pt"
+    assert stale.read_text(encoding="utf-8") == "old"
+
+
+def test_run_post_fit_calibration_refreshes_explicit_override(tmp_path):
+    """Verify an explicit uncertainty_selection uq_file override receives the new calibration."""
+    xyz, mlip = _post_fit_inputs(tmp_path, "pot_v1")
+    override = tmp_path / "override_llpr.pt"
+    override.write_text("old", encoding="utf-8")
+    state = EnsembleState(
+        configs=[str(xyz)],
+        outfile=[str(xyz)],
+        mlip_strategy=mlip,
+        calculation_kwargs={"uncertainty_selection": {"uq_file": str(override)}},
+    )
+    res = _run_post_fit_with_stubs(state)
+    assert res["uq_file"] == str(override)
+    assert override.read_text(encoding="utf-8") == "pt"
+    assert mlip.uq_file == str(override)
+
+
+def test_setup_logging_switches_to_requested_file(tmp_path):
+    """Verify an explicit log_file replaces a handler writing elsewhere."""
+    pkg_logger = logging.getLogger("mlipflow")
+    orig_handlers = list(pkg_logger.handlers)
+    first, second = tmp_path / "a.log", tmp_path / "b.log"
+    try:
+        for h in list(pkg_logger.handlers):
+            pkg_logger.removeHandler(h)
+        setup_logging(log_file=first)
+        setup_logging(log_file=second)
+        targets = [
+            h.baseFilename
+            for h in pkg_logger.handlers
+            if getattr(h, "_mlipflow_file_handler", False)
+        ]
+        assert targets == [str(second.resolve())]
+    finally:
+        for h in list(pkg_logger.handlers):
+            if getattr(h, "_mlipflow_file_handler", False) or getattr(
+                h, "_mlipflow_stream_handler", False
+            ):
+                h.close()
+            pkg_logger.removeHandler(h)
+        for h in orig_handlers:
+            pkg_logger.addHandler(h)
+
+
 def test_validate_llpr_artefact(tmp_path):
     """Verify validate_llpr_artefact resolves uq_file and rejects missing or 0-byte artefacts."""
     mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")

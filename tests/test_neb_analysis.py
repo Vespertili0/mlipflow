@@ -289,6 +289,8 @@ def test_plot_band_and_comparison_uq_annotations(single_path):
     ax_mace = neb_uq.plot_band(path_index=0, prefix="MACE", show_uq=True)
     assert len(ax_mace.texts) == 5
     assert any("0.14" in t.get_text() for t in ax_mace.texts)
+    assert all("eV/Å" in t.get_text() for t in ax_mace.texts)
+    assert not any(t.get_text().startswith("±") for t in ax_mace.texts)
 
     # show_uq=False on MACE -> 0 annotations
     ax_no_uq = neb_uq.plot_band(path_index=0, prefix="MACE", show_uq=False)

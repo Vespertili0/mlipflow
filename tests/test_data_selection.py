@@ -894,3 +894,47 @@ def test_greedy_fps_1d_sims_bit_identical():
     )
     assert [at.info["fid"] for at in out_p] == sorted(ref_sel_p)
     assert got_dists_p == ref_dists_p
+
+
+def _scope_kwargs():
+    return {
+        "max_uq_key": "MACE_max_uq",
+        "uq_delta_key": "MACE_uq_delta",
+        "uq_model_key": "MACE_uq_model",
+        "delta": 0.5,
+        "resolved_uq_name": "m.pt",
+        "uq_scope_key": "MACE_uq_scope",
+    }
+
+
+def _scoped_frame(scope_atom_indices):
+    from ase import Atoms
+
+    at = Atoms("H3", positions=np.arange(9, dtype=float).reshape(3, 3))
+    at.info["MACE_max_uq"] = 0.01
+    if scope_atom_indices != "missing":
+        at.info["MACE_uq_scope"] = uq_scope_signature(at, scope_atom_indices)
+    return at
+
+
+def test_inline_uq_scope_matching_is_accepted():
+    at = _scoped_frame([0])
+    assert selection_mod._can_use_inline_uq([at], atom_indices=[0], **_scope_kwargs())
+
+
+def test_inline_uq_scope_mismatch_falls_back(caplog):
+    at = _scoped_frame([0])
+    with caplog.at_level("WARNING", logger="mlipflow.data.selection"):
+        assert not selection_mod._can_use_inline_uq(
+            [at], atom_indices=None, **_scope_kwargs()
+        )
+    assert any("atom scope mismatch" in r.message for r in caplog.records)
+
+
+def test_inline_uq_scope_missing_falls_back(caplog):
+    at = _scoped_frame("missing")
+    with caplog.at_level("WARNING", logger="mlipflow.data.selection"):
+        assert not selection_mod._can_use_inline_uq(
+            [at], atom_indices=None, **_scope_kwargs()
+        )
+    assert any("atom scope mismatch" in r.message for r in caplog.records)

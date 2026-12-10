@@ -89,6 +89,31 @@ def test_force_check_uq_threshold_and_inf_nan():
     assert bool(abort_uq.atoms_ok(at)) is False
 
 
+def test_force_check_rejects_missing_uq_bound():
+    """Verify a requested but absent uncertainty bound rejects the frame."""
+    at = Atoms("H")
+    calc = MagicMock()
+    calc.get_forces.return_value = np.array([[0.2, 0.0, 0.0]])
+    calc.results = {}
+    at.calc = calc
+    abort_uq = ForceCheck(threshold=1.0, n_failed_steps=1, uq_threshold=0.25)
+    assert bool(abort_uq.atoms_ok(at)) is False
+
+
+def test_macellpr_clears_owned_uq_fields():
+    """Verify stale UQ annotations are removed while unrelated keys survive."""
+    at = Atoms("H2")
+    for key in ("max_uq", "max_uq_p90", "uq_delta", "uq_model", "uq_scope"):
+        at.info[f"MACE_{key}"] = 1.0
+    at.info["other"] = 3
+    at.arrays["MACE_atom_uq"] = np.ones(2)
+    calc = MACELLPRCalculator(model_paths="x.model", uq_file=None, compute_uq=False)
+    calc._clear_owned_uq_fields(at)
+    assert not any(k.startswith("MACE_") for k in at.info)
+    assert "MACE_atom_uq" not in at.arrays
+    assert at.info["other"] == 3
+
+
 def test_select_config():
     # Helper to create list of dummy objects
     traj = list(range(20))
