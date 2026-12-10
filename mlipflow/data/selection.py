@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -568,10 +571,24 @@ def _can_use_inline_uq(
     resolved_uq_name: str,
 ) -> bool:
     """Validate whether pre-populated inline UQ scores can safely pre-filter the pool."""
-    if not all(max_uq_key in at.info for at in pool_configs):
+    missing_count = sum(1 for at in pool_configs if max_uq_key not in at.info)
+    if missing_count > 0:
+        logger.warning(
+            "Inline UQ key %r missing on %d / %d pool frames; "
+            "falling back to full-pool descriptor extraction.",
+            max_uq_key,
+            missing_count,
+            len(pool_configs),
+        )
         return False
 
     for at in pool_configs:
+        if math.isnan(float(at.info[max_uq_key])):
+            logger.warning(
+                "Inline UQ key %r contains NaN; falling back to full-pool descriptor extraction.",
+                max_uq_key,
+            )
+            return False
         if uq_delta_key in at.info:
             stored_delta = float(at.info[uq_delta_key])
             if not math.isclose(stored_delta, float(delta), rel_tol=0.0, abs_tol=1e-9):
@@ -600,13 +617,22 @@ def _can_use_inline_uq(
 def _write_selected_configs(
     out_file: str | Path, selected_configs: list[Atoms]
 ) -> None:
-    """Write selected configurations (or an empty 0-byte file if none were selected)."""
+    """Atomically write selected configurations (or a 0-byte file if none were selected)."""
     out_path = Path(out_file)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if selected_configs:
-        OutputSpec(str(out_path), overwrite=True).write(ConfigSet(selected_configs))
-    else:
-        out_path.write_text("", encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".xyz", dir=out_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if selected_configs:
+            OutputSpec(str(tmp_path), overwrite=True).write(ConfigSet(selected_configs))
+        else:
+            tmp_path.write_text("", encoding="utf-8")
+        tmp_path.replace(out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
 
 def select_by_uncertainty(
@@ -616,6 +642,7 @@ def select_by_uncertainty(
     uq_file: str | Path | None = None,
     force_tol_eVA: float = 0.10,
     min_select_count: int = 0,
+    max_select_count: int | None = None,
     atom_indices: slice | Sequence[int] | np.ndarray | None = None,
     exclude_fixed: bool = True,
     delta: float = 0.50,
@@ -652,6 +679,10 @@ def select_by_uncertainty(
         Optional greedy top-K fallback count when zero structures exceed
         ``force_tol_eVA``, activated only if at least one element in
         ``element_metrics`` exceeds ``element_error_target``.
+    max_select_count : int or None, optional
+        Optional maximum number of structures to select when ``n_passing > 0``.
+        When ``None`` (default), selects until all remaining candidates drop
+        below ``force_tol_eVA``.
     atom_indices : slice or Sequence of int or np.ndarray, optional
         Optional subset of active atom indices to score.
     exclude_fixed : bool, default=True
@@ -716,6 +747,18 @@ def select_by_uncertainty(
         _write_selected_configs(out_file, [])
         return []
 
+    logger.info(
+        "Loaded LLPR artefact %s and %d pool configurations "
+        "(device=%s, dtype=%s, tau_F=%.3f eV/A, delta=%.2f, max_select_count=%s).",
+        resolved_uq,
+        len(pool_configs),
+        device,
+        dtype,
+        force_tol_eVA,
+        delta,
+        max_select_count,
+    )
+
     prefix = getattr(mlip_strategy, "mlip_prefix", "MACE_")
     if not isinstance(prefix, str):
         prefix = "MACE_"
@@ -746,11 +789,21 @@ def select_by_uncertainty(
     def _extract_and_score(
         indices: Sequence[int],
     ) -> tuple[list[np.ndarray], list[np.ndarray], list[float]]:
+        n_total = len(indices)
+        if n_total == 0:
+            return [], [], []
+        logger.info(
+            "Extracting MACE descriptors and LLPR scores for %d configurations on %s...",
+            n_total,
+            device,
+        )
         mace_calc = _get_mace_calc()
         descs_list: list[np.ndarray] = []
         nums_list: list[np.ndarray] = []
         struct_scores: list[float] = []
-        for idx in indices:
+        t0 = time.monotonic()
+        progress_interval = 100
+        for pos, idx in enumerate(indices, start=1):
             at = pool_configs[idx]
             active_idx = llpr._get_active_indices(at, atom_indices, exclude_fixed)
             full_atom_uq = np.zeros(len(at), dtype=np.float64)
@@ -769,11 +822,29 @@ def select_by_uncertainty(
                 struct_uq = q_struct * float(np.max(cal_atom))
                 descs_list.append(desc)
                 nums_list.append(nums)
+            if math.isnan(struct_uq):
+                logger.warning(
+                    "Pool configuration %d produced NaN LLPR score; treating as non-passing.",
+                    idx,
+                )
             at.arrays[atom_uq_key] = full_atom_uq
             at.info[max_uq_key] = float(struct_uq)
             at.info[uq_delta_key] = float(delta)
             at.info[uq_model_key] = resolved_uq_name
             struct_scores.append(float(struct_uq))
+            if pos % progress_interval == 0 or pos == n_total:
+                elapsed = time.monotonic() - t0
+                rate = pos / elapsed if elapsed > 0 else 0.0
+                eta = (n_total - pos) / rate if rate > 0 else 0.0
+                logger.info(
+                    "Descriptor extraction progress: %d / %d frames "
+                    "(%.1fs elapsed, %.1f frames/s, ETA %.1fs).",
+                    pos,
+                    n_total,
+                    elapsed,
+                    rate,
+                    eta,
+                )
         return descs_list, nums_list, struct_scores
 
     inline_fast_path = use_inline_uq and _can_use_inline_uq(
@@ -787,6 +858,7 @@ def select_by_uncertainty(
 
     all_descs: list[np.ndarray] | None = None
     all_nums: list[np.ndarray] | None = None
+    all_scores: list[float] | None = None
     selected_indices: list[int] = []
 
     if inline_fast_path:
@@ -795,20 +867,33 @@ def select_by_uncertainty(
             for i, at in enumerate(pool_configs)
             if float(at.info[max_uq_key]) > force_tol_eVA
         ]
+        logger.info(
+            "Using inline UQ pre-filter (%s): %d / %d frames exceed tau_F=%.3f eV/A.",
+            max_uq_key,
+            len(passing_indices),
+            len(pool_configs),
+            force_tol_eVA,
+        )
         if passing_indices:
-            pass_descs, pass_nums, _ = _extract_and_score(passing_indices)
+            pass_descs, pass_nums, pass_scores = _extract_and_score(passing_indices)
             rel_selected = llpr.select_sequential_batch(
                 candidate_descs=pass_descs,
                 candidate_numbers=pass_nums,
                 force_tol_eVA=force_tol_eVA,
                 delta=delta,
+                max_select_count=max_select_count,
+                initial_scores=pass_scores,
             )
             selected_indices = [passing_indices[r] for r in rel_selected]
     else:
+        logger.info(
+            "Running full-pool MACE descriptor extraction and LLPR scoring on %d frames...",
+            len(pool_configs),
+        )
         all_indices = list(range(len(pool_configs)))
-        all_descs, all_nums, init_scores = _extract_and_score(all_indices)
+        all_descs, all_nums, all_scores = _extract_and_score(all_indices)
         passing_indices = [
-            i for i, score in enumerate(init_scores) if score > force_tol_eVA
+            i for i, score in enumerate(all_scores) if score > force_tol_eVA
         ]
         if passing_indices:
             rel_selected = llpr.select_sequential_batch(
@@ -816,6 +901,8 @@ def select_by_uncertainty(
                 candidate_numbers=[all_nums[i] for i in passing_indices],
                 force_tol_eVA=force_tol_eVA,
                 delta=delta,
+                max_select_count=max_select_count,
+                initial_scores=[all_scores[i] for i in passing_indices],
             )
             selected_indices = [passing_indices[r] for r in rel_selected]
 
@@ -830,8 +917,13 @@ def select_by_uncertainty(
                 resolved_uq,
             )
         elif _element_exceeds_target(effective_metrics, target, element_error_metric):
-            if all_descs is None or all_nums is None:
-                all_descs, all_nums, _ = _extract_and_score(
+            logger.info(
+                "0 structures exceeded tau_F=%.3f eV/A; running greedy top-%d fallback.",
+                force_tol_eVA,
+                min_select_count,
+            )
+            if all_descs is None or all_nums is None or all_scores is None:
+                all_descs, all_nums, all_scores = _extract_and_score(
                     list(range(len(pool_configs)))
                 )
             selected_indices = llpr.select_sequential_batch(
@@ -840,6 +932,13 @@ def select_by_uncertainty(
                 force_tol_eVA=force_tol_eVA,
                 delta=delta,
                 top_k=min_select_count,
+                initial_scores=all_scores,
+            )
+        else:
+            logger.info(
+                "0 structures exceeded tau_F=%.3f eV/A and all element metrics are "
+                "within target; skipping min_select_count fallback.",
+                force_tol_eVA,
             )
 
     selected_configs = [pool_configs[i] for i in selected_indices]

@@ -12,6 +12,7 @@ from ase.constraints import FixAtoms
 from ase.io import read, write
 
 from mlipflow.adapters.wflio import MACELLPRCalculator
+from mlipflow.data.io import setup_logging
 from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.graphflow.nodes import (
     EnsembleState,
@@ -953,3 +954,56 @@ def test_validate_llpr_artefact(tmp_path):
         )
     )
     assert out_state["uq_file"] == str(valid_pt)
+
+
+def test_setup_logging_idempotent_and_caplog_compatible(tmp_path, caplog):
+    """Verify setup_logging configures mlipflow logger idempotently and preserves caplog."""
+    pkg_logger = logging.getLogger("mlipflow")
+    orig_handlers = list(pkg_logger.handlers)
+    orig_level = pkg_logger.level
+    orig_propagate = pkg_logger.propagate
+
+    log_path = tmp_path / "mlipflow_test.log"
+    try:
+        for h in list(pkg_logger.handlers):
+            pkg_logger.removeHandler(h)
+
+        # Simulate a third-party library already installing a root handler
+        root_logger = logging.getLogger()
+        dummy_root_handler = logging.NullHandler()
+        root_logger.addHandler(dummy_root_handler)
+        try:
+            configured = setup_logging(log_file=log_path)
+            setup_logging(log_file=log_path)
+            assert configured is pkg_logger
+            assert pkg_logger.propagate is True
+
+            file_handlers = [
+                h
+                for h in pkg_logger.handlers
+                if getattr(h, "_mlipflow_file_handler", False)
+            ]
+            assert len(file_handlers) == 1
+
+            test_logger = logging.getLogger("mlipflow.test_setup_logging")
+            caplog.clear()
+            with caplog.at_level(logging.INFO, logger="mlipflow"):
+                test_logger.info("observability_check_message")
+
+            assert "observability_check_message" in log_path.read_text(encoding="utf-8")
+            assert any(
+                "observability_check_message" in rec.message for rec in caplog.records
+            )
+        finally:
+            root_logger.removeHandler(dummy_root_handler)
+    finally:
+        for h in list(pkg_logger.handlers):
+            if getattr(h, "_mlipflow_file_handler", False) or getattr(
+                h, "_mlipflow_stream_handler", False
+            ):
+                h.close()
+            pkg_logger.removeHandler(h)
+        for h in orig_handlers:
+            pkg_logger.addHandler(h)
+        pkg_logger.setLevel(orig_level)
+        pkg_logger.propagate = orig_propagate

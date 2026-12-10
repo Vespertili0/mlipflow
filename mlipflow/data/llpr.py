@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import heapq
 import logging
 import math
+import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +27,20 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LAMBDA_GRID: tuple[float, ...] = (1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)
 DEFAULT_CALIBRATION_DELTAS: tuple[float, ...] = (0.50, 0.20, 0.10)
+
+
+@contextmanager
+def _cap_torch_threads(max_threads: int = 4):
+    """Temporarily cap PyTorch intra-op CPU threads to avoid OpenMP thrashing."""
+    orig_threads = torch.get_num_threads()
+    capped = orig_threads > max_threads
+    if capped:
+        torch.set_num_threads(max_threads)
+    try:
+        yield
+    finally:
+        if capped:
+            torch.set_num_threads(orig_threads)
 
 
 def _iter_configs(configs: str | Path | ConfigSet | Iterable[Atoms]) -> Iterable[Atoms]:
@@ -331,13 +348,18 @@ class PerElementLLPR:
         force_tol_eVA: float = 0.10,
         delta: float = 0.50,
         top_k: int | None = None,
+        max_select_count: int | None = None,
+        initial_scores: Sequence[float] | None = None,
+        log_interval: int = 25,
     ) -> list[int]:
-        """Select non-redundant structures via greedy per-element Gram/Cholesky updates.
+        """Select non-redundant structures via Lazy Greedy per-element Gram/Cholesky updates.
 
         Works strictly on in-memory copies of ``self.gram_matrices`` and
         ``self.cholesky_factors`` while holding training prior variances
         :math:`\\sigma_Z^2` and split-conformal multipliers fixed so calibrated
-        scores decrease monotonically as environments are selected.
+        scores decrease monotonically as environments are selected. Uses Minoux's
+        Lazy Greedy max-heap and a batched initial scoring pass to preserve
+        exact greedy ordering at a fraction of eager ``solve_triangular`` calls.
 
         Parameters
         ----------
@@ -355,6 +377,14 @@ class PerElementLLPR:
             If provided, selects up to ``top_k`` candidates in greedy Gram-update
             order without applying the ``force_tol_eVA`` pruning gate (used for
             diversity-preserving fallback selection).
+        max_select_count : int or None, optional
+            Optional maximum number of candidates to select when ``top_k is None``.
+        initial_scores : Sequence of float or None, optional
+            Optional pre-computed initial calibrated candidate scores matching
+            ``candidate_descs`` length, skipping the initial batched pass.
+        log_interval : int, default=25
+            Emit a progress log line every ``log_interval`` selected candidates
+            (set ``<= 0`` to suppress periodic progress logs).
 
         Returns
         -------
@@ -366,7 +396,8 @@ class PerElementLLPR:
         RuntimeError
             If called before ``fit()``.
         ValueError
-            If ``candidate_descs`` and ``candidate_numbers`` lengths differ.
+            If ``candidate_descs``, ``candidate_numbers``, or ``initial_scores``
+            lengths differ.
         """
         if not self.gram_matrices or not self.cholesky_factors:
             raise RuntimeError(
@@ -376,10 +407,16 @@ class PerElementLLPR:
             raise ValueError(
                 "candidate_descs and candidate_numbers must have identical lengths."
             )
+        if initial_scores is not None and len(initial_scores) != len(candidate_descs):
+            raise ValueError(
+                "initial_scores and candidate_descs must have identical lengths."
+            )
         n_candidates = len(candidate_descs)
         if n_candidates == 0:
             return []
         if top_k is not None and top_k <= 0:
+            return []
+        if top_k is None and max_select_count is not None and max_select_count <= 0:
             return []
 
         cal = self.get_calibration(delta)
@@ -387,86 +424,223 @@ class PerElementLLPR:
         q_atom_by_z: dict[int, float] = dict(cal["q_atom_by_z"])
         q_struct = float(cal["q_struct"])
 
-        # Clone working Gram/Cholesky state and freeze training prior variances sigma_Z^2
-        work_grams: dict[int, torch.Tensor] = {
-            z: g.detach().clone() for z, g in self.gram_matrices.items()
-        }
-        work_chols: dict[int, torch.Tensor] = {
-            z: chol.detach().clone() for z, chol in self.cholesky_factors.items()
-        }
-        sigma2_by_z: dict[int, float] = {
-            z: self._compute_sigma2(g, self.lambda_reg)
-            for z, g in self.gram_matrices.items()
-        }
+        is_cpu = torch.device(self.device).type == "cpu"
+        with _cap_torch_threads(4) if is_cpu else nullcontext():
+            # Clone working Gram/Cholesky state and freeze training prior variances sigma_Z^2
+            work_grams: dict[int, torch.Tensor] = {
+                z: g.detach().clone() for z, g in self.gram_matrices.items()
+            }
+            work_chols: dict[int, torch.Tensor] = {
+                z: chol.detach().clone() for z, chol in self.cholesky_factors.items()
+            }
+            sigma2_by_z: dict[int, float] = {
+                z: self._compute_sigma2(g, self.lambda_reg)
+                for z, g in self.gram_matrices.items()
+            }
 
-        cand_feats = [
-            torch.as_tensor(
-                np.asarray(d, dtype=np.float64), dtype=torch.float64, device=self.device
-            )
-            for d in candidate_descs
-        ]
-        cand_nums = [np.asarray(n, dtype=int) for n in candidate_numbers]
-        cand_elem_sets = [{int(z) for z in np.unique(n)} for n in cand_nums]
-
-        def _score_candidate(idx: int) -> float:
-            nums = cand_nums[idx]
-            if len(nums) == 0:
-                return 0.0
-            raw = self._score_feature_tensor(cand_feats[idx], nums, work_chols)
-            cal_atom = self._apply_atom_calibration(raw, nums, q_atom, q_atom_by_z)
-            return q_struct * float(np.max(cal_atom))
-
-        scores = [_score_candidate(i) for i in range(n_candidates)]
-
-        if top_k is not None:
-            remaining = list(range(n_candidates))
-            max_picks: int | None = min(int(top_k), n_candidates)
-        else:
-            remaining = [i for i, s in enumerate(scores) if s > force_tol_eVA]
-            max_picks = None
-
-        selected: list[int] = []
-        while remaining:
-            if max_picks is not None and len(selected) >= max_picks:
-                break
-
-            best_idx = max(remaining, key=lambda idx: (scores[idx], -idx))
-            selected.append(best_idx)
-            remaining.remove(best_idx)
-
-            if not remaining or (max_picks is not None and len(selected) >= max_picks):
-                break
-
-            feats_best = cand_feats[best_idx]
-            nums_best = cand_nums[best_idx]
-            updated_z: set[int] = set()
-            for z in cand_elem_sets[best_idx]:
-                mask_t = torch.as_tensor(
-                    nums_best == z, dtype=torch.bool, device=self.device
-                )
-                fz = feats_best[mask_t]
-                if fz.shape[0] == 0:
+            # Pre-group per-element features once per candidate (zero-copy on CPU)
+            cand_feats_by_z: list[dict[int, torch.Tensor]] = []
+            cand_elem_sets: list[tuple[int, ...]] = []
+            for descs, nums in zip(candidate_descs, candidate_numbers, strict=True):
+                nums_arr = np.asarray(nums, dtype=int)
+                if len(nums_arr) == 0:
+                    cand_feats_by_z.append({})
+                    cand_elem_sets.append(())
                     continue
-                gram_update = fz.T @ fz
-                if z not in work_grams:
-                    work_grams[z] = gram_update
-                    sigma2_by_z[z] = self._compute_sigma2(
-                        work_grams[z], self.lambda_reg
+                descs_np = np.ascontiguousarray(descs, dtype=np.float64)
+                feats_t = torch.from_numpy(descs_np)
+                if not is_cpu:
+                    feats_t = feats_t.to(self.device)
+                feats_map: dict[int, torch.Tensor] = {}
+                for z in np.unique(nums_arr):
+                    z_int = int(z)
+                    mask_t = torch.from_numpy(nums_arr == z).to(
+                        dtype=torch.bool, device=feats_t.device
                     )
+                    feats_map[z_int] = feats_t[mask_t]
+                cand_feats_by_z.append(feats_map)
+                cand_elem_sets.append(tuple(feats_map.keys()))
+
+            def _score_candidate(idx: int) -> float:
+                feats_z = cand_feats_by_z[idx]
+                if not feats_z:
+                    return 0.0
+                max_cal = 0.0
+                has_unseen = False
+                with torch.no_grad():
+                    for z_int, fz in feats_z.items():
+                        if torch.isnan(fz).any():
+                            return float("nan")
+                        if z_int not in work_chols:
+                            has_unseen = True
+                            continue
+                        z_vec = torch.linalg.solve_triangular(
+                            work_chols[z_int], fz.T, upper=False
+                        )
+                        quad = torch.sum(z_vec**2, dim=0)
+                        if torch.isnan(quad).any():
+                            return float("nan")
+                        raw_max = float(
+                            torch.sqrt(torch.clamp(quad, min=0.0)).max().item()
+                        )
+                        cal_max = q_atom_by_z.get(z_int, q_atom) * raw_max
+                        if cal_max > max_cal:
+                            max_cal = cal_max
+                if has_unseen:
+                    return float("inf")
+                return q_struct * max_cal
+
+            if initial_scores is not None:
+                scores = [float(s) for s in initial_scores]
+            else:
+                cands_by_z: dict[int, list[int]] = {}
+                for idx, feats_z in enumerate(cand_feats_by_z):
+                    for z_int in feats_z:
+                        cands_by_z.setdefault(z_int, []).append(idx)
+
+                raw_elem_max = [0.0] * n_candidates
+                has_nan = [False] * n_candidates
+                has_inf = [False] * n_candidates
+                with torch.no_grad():
+                    for z_int, members in cands_by_z.items():
+                        if z_int not in work_chols:
+                            for i in members:
+                                if torch.isnan(cand_feats_by_z[i][z_int]).any():
+                                    has_nan[i] = True
+                                else:
+                                    has_inf[i] = True
+                            continue
+                        chunks = [cand_feats_by_z[i][z_int] for i in members]
+                        all_fz = (
+                            chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+                        )
+                        z_vec = torch.linalg.solve_triangular(
+                            work_chols[z_int], all_fz.T, upper=False
+                        )
+                        quad = torch.sum(z_vec**2, dim=0)
+                        q_z = q_atom_by_z.get(z_int, q_atom)
+                        offset = 0
+                        for i, fz in zip(members, chunks, strict=True):
+                            n_seg = fz.shape[0]
+                            seg = quad[offset : offset + n_seg]
+                            offset += n_seg
+                            if torch.isnan(seg).any():
+                                has_nan[i] = True
+                            else:
+                                val = q_z * float(
+                                    torch.sqrt(torch.clamp(seg, min=0.0)).max().item()
+                                )
+                                if val > raw_elem_max[i]:
+                                    raw_elem_max[i] = val
+
+                scores = [
+                    float("nan")
+                    if has_nan[i]
+                    else (float("inf") if has_inf[i] else q_struct * raw_elem_max[i])
+                    for i in range(n_candidates)
+                ]
+
+            apply_tol = top_k is None
+            max_picks: int | None = (
+                min(int(top_k), n_candidates) if top_k is not None else max_select_count
+            )
+
+            heap: list[tuple[float, int, int]] = []
+            for i, s in enumerate(scores):
+                if math.isnan(s):
+                    logger.warning("Skipping candidate %d with NaN LLPR score.", i)
+                    continue
+                if apply_tol and s <= force_tol_eVA:
+                    continue
+                heap.append((-s, i, 0))
+            heapq.heapify(heap)
+
+            logger.info(
+                "Starting Lazy Greedy LLPR batch selection on %d / %d active candidates "
+                "(mode=%s, max_picks=%s, device=%s).",
+                len(heap),
+                n_candidates,
+                f"top_k={top_k}" if top_k is not None else f"tau_F={force_tol_eVA:.3f}",
+                max_picks,
+                self.device,
+            )
+
+            selected: list[int] = []
+            elem_last_step: dict[int, int] = {}
+            step = 0
+            n_refreshes = 0
+            t0 = time.monotonic()
+
+            while heap:
+                neg_score, idx, scored_at = heapq.heappop(heap)
+                is_stale = any(
+                    elem_last_step.get(z, 0) > scored_at for z in cand_elem_sets[idx]
+                )
+                if is_stale:
+                    new_score = _score_candidate(idx)
+                    n_refreshes += 1
+                    if math.isnan(new_score):
+                        logger.warning(
+                            "Dropping candidate %d after NaN refreshed score.", idx
+                        )
+                        continue
+                    if apply_tol and new_score <= force_tol_eVA:
+                        continue
+                    if heap:
+                        top_neg, top_idx, _ = heap[0]
+                        top_score = -top_neg
+                        if new_score < top_score or (
+                            new_score == top_score and idx > top_idx
+                        ):
+                            heapq.heappush(heap, (-new_score, idx, step))
+                            continue
+                    cur_score = new_score
                 else:
-                    work_grams[z] = work_grams[z] + gram_update
-                work_chols[z] = self._factorize_gram(work_grams[z], sigma2_by_z[z])
-                updated_z.add(z)
+                    cur_score = -neg_score
+                    if apply_tol and cur_score <= force_tol_eVA:
+                        continue
 
-            if updated_z:
-                for idx in remaining:
-                    if cand_elem_sets[idx] & updated_z:
-                        scores[idx] = _score_candidate(idx)
+                selected.append(idx)
+                step += 1
 
-            if max_picks is None:
-                remaining = [idx for idx in remaining if scores[idx] > force_tol_eVA]
+                if log_interval > 0 and len(selected) % log_interval == 0:
+                    logger.info(
+                        "LLPR selection progress: %d picked | top_score=%.4f eV/A | "
+                        "heap=%d | refreshes=%d (%.1fs elapsed).",
+                        len(selected),
+                        cur_score,
+                        len(heap),
+                        n_refreshes,
+                        time.monotonic() - t0,
+                    )
 
-        return selected
+                if not heap or (max_picks is not None and len(selected) >= max_picks):
+                    break
+
+                with torch.no_grad():
+                    for z_int, fz in cand_feats_by_z[idx].items():
+                        gram_update = fz.T @ fz
+                        if z_int not in work_grams:
+                            work_grams[z_int] = gram_update
+                            sigma2_by_z[z_int] = self._compute_sigma2(
+                                work_grams[z_int], self.lambda_reg
+                            )
+                        else:
+                            work_grams[z_int] = work_grams[z_int] + gram_update
+                        work_chols[z_int] = self._factorize_gram(
+                            work_grams[z_int], sigma2_by_z[z_int]
+                        )
+                        elem_last_step[z_int] = step
+
+            logger.info(
+                "Finished Lazy Greedy LLPR selection: picked %d / %d candidates "
+                "(%d lazy refreshes in %.2fs).",
+                len(selected),
+                n_candidates,
+                n_refreshes,
+                time.monotonic() - t0,
+            )
+            return selected
 
     @staticmethod
     def _apply_atom_calibration(

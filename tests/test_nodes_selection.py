@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import torch
 from ase import Atoms
 from ase.io import read, write
 from mace.calculators import MACECalculator
@@ -344,3 +345,115 @@ def test_select_by_uncertainty_rejects_empty_pt_with_resolved_path(tmp_path):
     msg = str(exc_info.value)
     assert str(empty_pt.resolve()) in msg
     assert "empty" in msg.lower()
+
+
+def test_run_config_uncertainty_selection_device_cap_and_zero_byte_idempotency(
+    tmp_path,
+):
+    """Verify CUDA auto-default, max_select_count forwarding, and 0-byte idempotency."""
+    mlip_strategy = MACEModel(mlip_name="pot_v0", run_mode="local")
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        # 1. Auto-selects cuda when available, cpu otherwise, and forwards max_select_count
+        state_cuda = EnsembleState(
+            configs=["pool.xyz"],
+            iteration=1,
+            step_counter=1,
+            mlip_strategy=mlip_strategy,
+            uq_file="pot_v0_llpr.pt",
+            calculation_kwargs={
+                "uncertainty_selection": {"force_tol_eVA": 0.12, "max_select_count": 15}
+            },
+        )
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch(
+                "mlipflow.graphflow.nodes.select_by_uncertainty",
+                return_value=[Atoms("H")],
+            ) as mock_sel,
+        ):
+            run_config_uncertainty_selection(state_cuda)
+            assert mock_sel.call_args.kwargs["device"] == "cuda"
+            assert mock_sel.call_args.kwargs["max_select_count"] == 15
+
+        state_cpu = EnsembleState(
+            configs=["pool.xyz"],
+            iteration=1,
+            step_counter=2,
+            mlip_strategy=mlip_strategy,
+            uq_file="pot_v0_llpr.pt",
+            calculation_kwargs={"uncertainty_selection": {"force_tol_eVA": 0.12}},
+        )
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch(
+                "mlipflow.graphflow.nodes.select_by_uncertainty",
+                return_value=[Atoms("H")],
+            ) as mock_sel_cpu,
+        ):
+            run_config_uncertainty_selection(state_cpu)
+            assert mock_sel_cpu.call_args.kwargs["device"] == "cpu"
+            assert mock_sel_cpu.call_args.kwargs["max_select_count"] is None
+
+        # 2. Completed 0-byte selected_configs.xyz skips re-running and restores selected_count=0
+        zero_out = tmp_path / "iterations" / "iter_1" / "03_selected_configs.xyz"
+        zero_out.parent.mkdir(parents=True, exist_ok=True)
+        zero_out.write_text("", encoding="utf-8")
+        state_zero = EnsembleState(
+            configs=["pool.xyz"],
+            iteration=1,
+            step_counter=3,
+            mlip_strategy=mlip_strategy,
+            uq_file="pot_v0_llpr.pt",
+        )
+        with patch("mlipflow.graphflow.nodes.select_by_uncertainty") as mock_skip:
+            res_zero = run_config_uncertainty_selection(state_zero)
+            mock_skip.assert_not_called()
+            assert res_zero["selected_count"] == 0
+            assert res_zero["configs"] == [str(zero_out)]
+    finally:
+        os.chdir(cwd)
+
+
+def test_run_mlip_sp_does_not_leak_cuda_to_remote_workers(tmp_path):
+    """Verify uncertainty_selection.device='cuda' only propagates to run_mlip_sp when run_mode='local'."""
+    in_xyz = tmp_path / "in.xyz"
+    write(in_xyz, [Atoms("H")])
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        for idx, (mode, expect_device) in enumerate(
+            [("remote", None), ("local", "cuda")], start=1
+        ):
+            mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode=mode)
+            mlip.remote_info = None
+            captured_kw: dict = {}
+
+            def _spy_get_calc(job_name, _cap=captured_kw, **kw):
+                _ = job_name
+                _cap.clear()
+                _cap.update(kw)
+                return ("dummy", [], {})
+
+            mlip.get_calculator = MagicMock(side_effect=_spy_get_calc)
+
+            def _fake_sp(out_file, **_kw):
+                target = out_file[0] if isinstance(out_file, list) else out_file
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                write(target, [Atoms("H")])
+
+            state = EnsembleState(
+                configs=[str(in_xyz)],
+                iteration=1,
+                step_counter=idx,
+                mlip_strategy=mlip,
+                calculation_kwargs={"uncertainty_selection": {"device": "cuda"}},
+            )
+            with patch(
+                "mlipflow.graphflow.nodes.run_single_point", side_effect=_fake_sp
+            ):
+                run_mlip_sp(state)
+            assert captured_kw.get("device") == expect_device
+    finally:
+        os.chdir(cwd)

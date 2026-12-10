@@ -108,7 +108,7 @@ class EnsembleState(TypedDict):
                 - 'dispersion': whether to evaluate MACE with D3 dispersion during calibration
                   (default: dft_scf.dftd3 or False, matching dispersion-free DFT)
                 - 'dtype': calculator dtype (default: mlip_sp.dtype or 'float32')
-                - 'device': PyTorch device (default: uncertainty_selection.device or 'cpu')
+                - 'device': PyTorch device (default: uncertainty_selection.device, else 'cuda' if available else 'cpu')
                 - 'atom_indices': optional active atom indices (default: uncertainty_selection.atom_indices or None)
                 - 'exclude_fixed': exclude FixAtoms constraints (default: uncertainty_selection.exclude_fixed or True)
                 - 'invariants_only': use invariant MACE descriptors (default: True)
@@ -120,10 +120,11 @@ class EnsembleState(TypedDict):
             - 'uncertainty_selection': kwargs for Sequential Batch LLPR selection
                 - 'force_tol_eVA': physical worst-atom error threshold in eV/A (default: 0.10)
                 - 'min_select_count': optional greedy top-K fallback count when n_passing == 0 (default: 0)
+                - 'max_select_count': optional maximum number of structures to select when n_passing > 0 (default: None)
                 - 'atom_indices': optional active atom indices (default: None)
                 - 'exclude_fixed': exclude FixAtoms constraints (default: True)
                 - 'delta': miscoverage level for calibrated selection bounds (default: 0.50)
-                - 'device': PyTorch device (default: 'cpu')
+                - 'device': PyTorch device (default: 'cuda' if available else 'cpu')
                 - 'dtype': MACECalculator dtype (default: 'float32')
                 - 'element_error_target': target element error gating fallback (default: force_tol_eVA)
                 - 'element_error_metric': metric key ('mae', 'p90', 'max_err') (default: 'p90')
@@ -568,9 +569,15 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
         sel_kwargs = state.get("calculation_kwargs", {}).get(
             "uncertainty_selection", {}
         )
-        for key in ("atom_indices", "exclude_fixed", "device"):
+        for key in ("atom_indices", "exclude_fixed"):
             if key not in mlip_kwargs and key in sel_kwargs:
                 mlip_kwargs[key] = sel_kwargs[key]
+        if (
+            "device" not in mlip_kwargs
+            and "device" in sel_kwargs
+            and getattr(mlip, "run_mode", "remote") == "local"
+        ):
+            mlip_kwargs["device"] = sel_kwargs["device"]
         if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
             mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
         if "uq_file" not in mlip_kwargs:
@@ -829,7 +836,11 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
 
     dispersion = cal_kwargs.get("dispersion", dft_kwargs.get("dftd3", False))
     dtype = cal_kwargs.get("dtype", mlip_sp_kwargs.get("dtype", "float32"))
-    device = cal_kwargs.get("device", sel_kwargs.get("device", "cpu"))
+    device = (
+        cal_kwargs.get("device")
+        or sel_kwargs.get("device")
+        or ("cuda" if torch.cuda.is_available() else "cpu")
+    )
     atom_indices = cal_kwargs.get("atom_indices", sel_kwargs.get("atom_indices", None))
     exclude_fixed = cal_kwargs.get(
         "exclude_fixed", sel_kwargs.get("exclude_fixed", True)
@@ -1022,9 +1033,15 @@ def _run_structure_generation_logic(
             sel_kwargs = state.get("calculation_kwargs", {}).get(
                 "uncertainty_selection", {}
             )
-            for key in ("atom_indices", "exclude_fixed", "device"):
+            for key in ("atom_indices", "exclude_fixed"):
                 if key not in mlip_kwargs and key in sel_kwargs:
                     mlip_kwargs[key] = sel_kwargs[key]
+            if (
+                "device" not in mlip_kwargs
+                and "device" in sel_kwargs
+                and getattr(mlip, "run_mode", "remote") == "local"
+            ):
+                mlip_kwargs["device"] = sel_kwargs["device"]
             if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
                 mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
             if "uq_file" not in mlip_kwargs:
@@ -1460,20 +1477,30 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
         step_counter=step_counter,
     )
 
-    if Path(selected_configs).exists() and Path(selected_configs).stat().st_size > 0:
+    selected_path = Path(selected_configs)
+    if selected_path.exists():
+        selected_count = (
+            0
+            if selected_path.stat().st_size == 0
+            else len(list(ConfigSet(selected_configs)))
+        )
         logger.info(
-            "Valid uncertainty selection output detected on disk. Skipping execution."
+            "Valid uncertainty selection output detected on disk (%d structures). Skipping execution.",
+            selected_count,
         )
         return {
             **state,
             "configs": [selected_configs],
-            "selected_count": len(list(ConfigSet(selected_configs))),
+            "selected_count": selected_count,
             "step_counter": step_counter + 1,
         }
 
     sel_kwargs = state.get("calculation_kwargs", {}).get("uncertainty_selection", {})
     mlip_strategy = state["mlip_strategy"]
     uq_file = _resolve_uq_file(state)
+    device = sel_kwargs.get("device") or (
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
 
     selected = select_by_uncertainty(
         pool_file=state["configs"],
@@ -1482,10 +1509,11 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
         uq_file=uq_file,
         force_tol_eVA=sel_kwargs.get("force_tol_eVA", 0.10),
         min_select_count=sel_kwargs.get("min_select_count", 0),
+        max_select_count=sel_kwargs.get("max_select_count", None),
         atom_indices=sel_kwargs.get("atom_indices", None),
         exclude_fixed=sel_kwargs.get("exclude_fixed", True),
         delta=sel_kwargs.get("delta", 0.50),
-        device=sel_kwargs.get("device", "cpu"),
+        device=device,
         dtype=sel_kwargs.get("dtype", "float32"),
         element_metrics=state.get("element_metrics"),
         element_error_target=sel_kwargs.get("element_error_target", None),

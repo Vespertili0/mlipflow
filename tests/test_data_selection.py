@@ -729,3 +729,69 @@ def test_log_convergence_table_logs_pass_and_fail_details(caplog):
         assert expected in rendered
         assert expected in log_text
     assert "iter 2" in log_text.lower() or "iteration 2" in log_text.lower()
+
+
+def test_select_by_uncertainty_missing_inline_uq_warns_nan_and_max_select_count(
+    tmp_path, caplog
+):
+    """Verify missing/NaN inline UQ warnings, max_select_count cap, and atomic file write."""
+    uq_file, spy, _make_at, D = _build_synthetic_llpr_fixture(tmp_path)
+    mace_model = MACEModel(
+        mlip_name=str(tmp_path / "synth"), run_mode="local", uq_file=str(uq_file)
+    )
+    Path(mace_model.model_file).write_text("placeholder", encoding="utf-8")
+
+    ood_a = np.zeros((2, D), dtype=np.float64)
+    ood_a[:, 2] = 2.0
+    ood_b = np.zeros((2, D), dtype=np.float64)
+    ood_b[:, 3] = 2.0
+
+    with patch("mlipflow.data.selection.MACECalculator", return_value=spy):
+        # 1. Missing MACE_max_uq on one frame logs warning and falls back to full-pool extraction
+        pool_missing = [_make_at(ood_a, "ood_a"), _make_at(ood_b, "ood_b")]
+        pool_missing[0].info["MACE_max_uq"] = 0.90
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="mlipflow.data.selection"):
+            sel_missing = select_by_uncertainty(
+                pool_file=pool_missing,
+                out_file=tmp_path / "sel_missing.xyz",
+                mlip_strategy=mace_model,
+                uq_file=uq_file,
+                force_tol_eVA=0.10,
+                delta=0.50,
+                use_inline_uq=True,
+            )
+        assert len(sel_missing) == 2
+        assert any("missing on 1 / 2" in rec.message for rec in caplog.records)
+
+        # 2. NaN in MACE_max_uq logs warning and falls back to full-pool extraction
+        pool_nan = [_make_at(ood_a, "ood_a"), _make_at(ood_b, "ood_b")]
+        pool_nan[0].info["MACE_max_uq"] = float("nan")
+        pool_nan[1].info["MACE_max_uq"] = 0.90
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="mlipflow.data.selection"):
+            sel_nan = select_by_uncertainty(
+                pool_file=pool_nan,
+                out_file=tmp_path / "sel_nan.xyz",
+                mlip_strategy=mace_model,
+                uq_file=uq_file,
+                force_tol_eVA=0.10,
+                delta=0.50,
+                use_inline_uq=True,
+            )
+        assert len(sel_nan) == 2
+        assert any("NaN" in rec.message for rec in caplog.records)
+
+        # 3. max_select_count caps selection across distinct OOD clusters and leaves no .tmp_ files
+        pool_cap = [_make_at(ood_a, "ood_a"), _make_at(ood_b, "ood_b")]
+        sel_capped = select_by_uncertainty(
+            pool_file=pool_cap,
+            out_file=tmp_path / "sel_capped.xyz",
+            mlip_strategy=mace_model,
+            uq_file=uq_file,
+            force_tol_eVA=0.10,
+            max_select_count=1,
+            delta=0.50,
+        )
+        assert len(sel_capped) == 1
+        assert list(tmp_path.glob(".tmp_*.xyz")) == []

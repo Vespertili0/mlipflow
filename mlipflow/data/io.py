@@ -2,19 +2,56 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import sys
 from pathlib import Path
 
 from ase.io import read, write
 
 
-def setup_logging():
-    logging.basicConfig(
-        filename="LOG.log",
-        filemode="a",
-        level=logging.DEBUG,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+def setup_logging(
+    log_file: str | Path | None = None, console_level: int = logging.INFO
+) -> logging.Logger:
+    """Configure idempotent file and console logging on the ``mlipflow`` logger."""
+    pkg_logger = logging.getLogger("mlipflow")
+    pkg_logger.setLevel(logging.DEBUG)
+    pkg_logger.propagate = True
+
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    has_file_handler = any(
+        getattr(h, "_mlipflow_file_handler", False) for h in pkg_logger.handlers
     )
+    if not has_file_handler:
+        target_log = (
+            Path(log_file)
+            if log_file is not None
+            else Path(os.environ.get("MLIPFLOW_LOG_FILE", "LOG.log"))
+        )
+        file_handler = logging.FileHandler(str(target_log), mode="a")
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(formatter)
+        file_handler._mlipflow_file_handler = True  # type: ignore[attr-defined]
+        pkg_logger.addHandler(file_handler)
+
+    has_stream_handler = any(
+        getattr(h, "_mlipflow_stream_handler", False) for h in pkg_logger.handlers
+    )
+    root_has_stream = any(
+        isinstance(h, logging.StreamHandler)
+        and not isinstance(h, logging.FileHandler)
+        and type(h).__name__ != "LogCaptureHandler"
+        for h in logging.getLogger().handlers
+    )
+    if not has_stream_handler and not root_has_stream:
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setLevel(console_level)
+        stream_handler.setFormatter(formatter)
+        stream_handler._mlipflow_stream_handler = True  # type: ignore[attr-defined]
+        pkg_logger.addHandler(stream_handler)
+
+    return pkg_logger
 
 
 def get_model_name(mlip_dir: str, fit_idx: int, mlip_prefix: str) -> str:
