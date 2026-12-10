@@ -16,7 +16,7 @@ from wfl.configset import ConfigSet, OutputSpec
 from wfl.select.by_descriptor import prep_descs_and_exclude
 
 import mlipflow.data.selection as selection_mod
-from mlipflow.data.llpr import PerElementLLPR
+from mlipflow.data.llpr import PerElementLLPR, uq_scope_signature
 from mlipflow.data.selection import (
     evaluate_element_convergence,
     log_convergence_table,
@@ -444,10 +444,12 @@ def test_select_by_uncertainty_inline_uq_prefilter_and_provenance(tmp_path, capl
         at.info["MACE_max_uq"] = 0.01
         at.info["MACE_uq_delta"] = 0.50
         at.info["MACE_uq_model"] = uq_file.name
+        at.info["MACE_uq_scope"] = uq_scope_signature(at, None)
     for at in pool[3:]:
         at.info["MACE_max_uq"] = 0.90
         at.info["MACE_uq_delta"] = 0.50
         at.info["MACE_uq_model"] = uq_file.name
+        at.info["MACE_uq_scope"] = uq_scope_signature(at, None)
 
     with patch("mlipflow.data.selection.MACECalculator", return_value=spy):
         # 1. use_inline_uq=True with matching provenance skips below-tol frames

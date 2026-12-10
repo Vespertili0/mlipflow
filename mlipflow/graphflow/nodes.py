@@ -917,8 +917,12 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
     strategy_uq = getattr(mlip_strategy, "uq_file", None)
     # Save to the same destination that downstream nodes resolve, so an explicit
     # override is refreshed after every fit instead of serving a stale calibration.
-    uq_file = _resolve_uq_file(state) or str(
-        Path(model_file).with_name(f"{Path(model_file).stem}_llpr.pt")
+    # (the previous iteration's state['uq_file'] is deliberately ignored: it would
+    # point at the older model version).
+    uq_file = (
+        sel_kwargs.get("uq_file")
+        or strategy_uq
+        or str(Path(model_file).with_name(f"{Path(model_file).stem}_llpr.pt"))
     )
     if strategy_uq is not None and str(strategy_uq) != str(uq_file):
         logger.warning(

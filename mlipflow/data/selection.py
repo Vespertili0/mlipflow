@@ -591,18 +591,6 @@ def _can_use_inline_uq(
         return False
 
     for at in pool_configs:
-        if uq_scope_key is not None:
-            expected_scope = uq_scope_signature(at, atom_indices, exclude_fixed)
-            stored_scope = at.info.get(uq_scope_key)
-            if stored_scope is None or str(stored_scope) != expected_scope:
-                logger.warning(
-                    "Inline UQ atom scope mismatch on %s (expected %r, found %r); "
-                    "falling back to full-pool scoring.",
-                    uq_scope_key,
-                    expected_scope,
-                    stored_scope,
-                )
-                return False
         if math.isnan(float(at.info[max_uq_key])):
             logger.warning(
                 "Inline UQ key %r contains NaN; falling back to full-pool descriptor extraction.",
@@ -629,6 +617,18 @@ def _can_use_inline_uq(
                     uq_model_key,
                     resolved_uq_name,
                     stored_model,
+                )
+                return False
+        if uq_scope_key is not None:
+            expected_scope = uq_scope_signature(at, atom_indices, exclude_fixed)
+            stored_scope = at.info.get(uq_scope_key)
+            if stored_scope is None or str(stored_scope) != expected_scope:
+                logger.warning(
+                    "Inline UQ atom scope mismatch on %s (expected %r, found %r); "
+                    "falling back to full-pool scoring.",
+                    uq_scope_key,
+                    expected_scope,
+                    stored_scope,
                 )
                 return False
     return True
