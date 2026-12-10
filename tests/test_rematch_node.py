@@ -432,7 +432,7 @@ class TestHelpers:
         S_np = S.numpy()
         e_arr = np.array(energies)
         dE = np.abs(e_arr[:, None] - e_arr[None, :])
-        gate = (0.90 <= S_np) & (dE <= 0.05)
+        gate = (S_np >= 0.90) & (dE <= 0.05)
         np.fill_diagonal(gate, False)
         W = np.zeros((6, 6), dtype=np.float64)
         idx = gate.nonzero()
