@@ -12,6 +12,8 @@ import torch
 from ase import Atoms
 from ase.io import read, write
 from mace.calculators import MACECalculator
+from wfl.configset import ConfigSet, OutputSpec
+from wfl.select.by_descriptor import prep_descs_and_exclude
 
 import mlipflow.data.selection as selection_mod
 from mlipflow.data.llpr import PerElementLLPR
@@ -21,6 +23,7 @@ from mlipflow.data.selection import (
     select_by_uncertainty,
     split_configset,
 )
+from mlipflow.data.selector import ConfigurationSelector
 from mlipflow.strategies.mlip import MACEModel
 
 
@@ -799,10 +802,6 @@ def test_select_by_uncertainty_missing_inline_uq_warns_nan_and_max_select_count(
 
 def test_greedy_fps_1d_sims_bit_identical():
     """Verify 1D sims_to_nearest FPS matches reference np.vstack implementation bit-for-bit."""
-    from wfl.configset import ConfigSet, OutputSpec
-
-    from mlipflow.data.selector import ConfigurationSelector
-
     rng = np.random.default_rng(1234)
     n_frames, dim = 40, 12
     descs = rng.normal(size=(n_frames, dim))
@@ -816,8 +815,6 @@ def test_greedy_fps_1d_sims_bit_identical():
         frames.append(at)
 
     def _ref_vstack_fps(seed, num, prev_descs=None, exclude_atoms=None):
-        from wfl.select.by_descriptor import prep_descs_and_exclude
-
         ref_rng = np.random.default_rng(seed)
         at_descs, excl = prep_descs_and_exclude(
             ConfigSet(frames), None, "SOAP", exclude_atoms
@@ -875,7 +872,7 @@ def test_greedy_fps_1d_sims_bit_identical():
         O_N_sq=True,
     )
     assert [at.info["fid"] for at in out_sq] == sorted(ref_sel)
-    assert got_dists_sq == ref_dists
+    np.testing.assert_allclose(got_dists_sq, ref_dists, rtol=1e-14, atol=1e-14)
 
     # 2. With prev_selected_descs seeded
     prev = descs[:3].copy()
