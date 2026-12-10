@@ -77,9 +77,7 @@ class GaussianCMLabeller:
         np.fill_diagonal(dist_mat, np.inf)
         return dist_mat
 
-    def _get_topology(
-        self, atoms: Atoms, dist_mat: np.ndarray | None = None
-    ) -> tuple:
+    def _get_topology(self, atoms: Atoms, dist_mat: np.ndarray | None = None) -> tuple:
         if dist_mat is None:
             dist_mat = self._get_distance_matrix(atoms)
 

@@ -275,8 +275,7 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
     uncertainty_thrs = calc_kwargs.get("fps_selection", {}).get("uncertainty_thrs", 12)
 
     uq_threshold = sampling_kwargs.get(
-        "uq_threshold",
-        sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold")),
+        "uq_threshold", sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold"))
     )
     uq_key = sampling_kwargs.get(
         "uq_key", sel_kwargs.get("uq_key", calc_kwargs.get("uq_key", "MACE_max_uq_p90"))
