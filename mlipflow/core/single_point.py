@@ -10,9 +10,8 @@ from wfl.autoparallelize import AutoparaInfo
 from wfl.calculators.generic import calculate as generic_calc
 from wfl.configset import ConfigSet, OutputSpec
 
-from mlipflow.data import clean_up, merge_clean_chunks, setup_logging
+from mlipflow.data import clean_up, merge_clean_chunks
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -229,24 +228,21 @@ def run_chunked_qe_sp(
     """
     if keep_info_keys is None:
         keep_info_keys = ["DFT_energy"]
-    chunk_list = _chunk_indices(in_file, chunk_size=chunk_size)
-    chunk_files = [f"tmp_{n}.xyz" for n in range(len(chunk_list))]
-
-    logger.info(f"Preparing {len(chunk_list)} batches of {chunk_size} for DFT-SP")
 
     # Load all configurations once via ConfigSet
     all_atoms_list = list(ConfigSet(in_file))
+    n_configs = len(all_atoms_list)
+    chunk_slices = [
+        slice(i, min(i + chunk_size, n_configs))
+        for i in range(0, n_configs, chunk_size)
+    ]
+    chunk_files = [f"tmp_{n}.xyz" for n in range(len(chunk_slices))]
+
+    logger.info(f"Preparing {len(chunk_slices)} batches of {chunk_size} for DFT-SP")
 
     # run single point calculations on each chunk
-    for n, chunk in enumerate(chunk_list):
-        if ":" in chunk:
-            parts = chunk.split(":")
-            start = int(parts[0]) if parts[0] else None
-            end = int(parts[1]) if len(parts) > 1 and parts[1] else None
-            step = int(parts[2]) if len(parts) > 2 and parts[2] else None
-            atoms = all_atoms_list[slice(start, end, step)]
-        else:
-            atoms = [all_atoms_list[int(chunk)]]
+    for n, chunk_slice in enumerate(chunk_slices):
+        atoms = all_atoms_list[chunk_slice]
 
         run_single_point(
             in_file=atoms,

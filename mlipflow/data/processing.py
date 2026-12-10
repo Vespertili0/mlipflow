@@ -12,12 +12,9 @@ from wfl.configset import ConfigSet, OutputSpec
 from wfl.map import map as wfl_map
 from wfl.utils.misc import atoms_to_list
 
-from mlipflow.data import setup_logging
-
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 

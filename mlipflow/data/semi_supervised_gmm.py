@@ -8,7 +8,6 @@ import torch
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet
 
-from mlipflow.data import setup_logging
 from mlipflow.data.gmm import (
     compute_descriptors,
     evaluate_structure_cluster_probability,
@@ -24,7 +23,6 @@ if TYPE_CHECKING:
 
     from mlipflow.strategies.mlip import MACEModel
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 

@@ -28,8 +28,6 @@ from wfl.utils.misc import atoms_to_list
 from wfl.utils.parallel import construct_calculator_picklesafe
 from wfl.utils.save_calc_results import at_copy_save_calc_results
 
-# from wfl.generate.md.utils import _get_temperature
-
 
 def _sample_autopara_wrappable(
     atoms,

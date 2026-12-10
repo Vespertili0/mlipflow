@@ -17,6 +17,7 @@ from mlipflow.graphflow.graphs import (
     execute_opt_neb_combination_block,
 )
 from mlipflow.graphflow.nodes import EnsembleState, run_convergence_check
+from mlipflow.utils._helpers import _as_path_list
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +53,6 @@ class ActiveLearningFlow(TypedDict):
     converged: NotRequired[bool]
     element_metrics: NotRequired[dict[int, dict[str, Any]]]
     ensemble_state: EnsembleState
-
-
-def _as_path_list(value: str | list[str] | None) -> list[str]:
-    """Normalize an optional file path or list of file paths to a list of strings."""
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value]
-    return list(value)
 
 
 def _propagate_iteration(state: ActiveLearningFlow) -> EnsembleState:

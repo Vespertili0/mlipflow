@@ -4,9 +4,6 @@ import logging
 
 import torch
 
-from mlipflow.data import setup_logging
-
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -44,7 +41,7 @@ def _compute_batched_rematch_block(
     zeta : int, optional
         Sharpness power applied to dot-product similarities.  Default ``1``.
     sinkhorn_iters : int, optional
-        Number of Sinkhorn alternating projection iterations.  Default ``30``.
+        Number of Sinkhorn alternating projection iterations.  Default ``100``.
     eps : float, optional
         Additive stabilisation constant to prevent division by zero.
         Default ``1e-12``.
@@ -76,7 +73,6 @@ def _compute_batched_rematch_block(
 
     # 4. Gibbs kernel with padding elements zeroed out
     # Stabilize S by subtracting the max value per pair
-    # Stabilize S
     S_max = S.max(dim=-1, keepdim=True)[0].max(dim=-2, keepdim=True)[0]
     K = torch.exp((S - S_max) / gamma) * mask_4d_float
 
@@ -84,16 +80,16 @@ def _compute_batched_rematch_block(
     v = torch.ones_like(c)
 
     # 5. Sinkhorn alternating projections
+    K_T = K.transpose(-1, -2).contiguous()
     for _ in range(sinkhorn_iters):
         Kv = torch.matmul(K, v.unsqueeze(-1)).squeeze(-1)
         u = r / (Kv + eps)
 
-        KTu = torch.matmul(K.transpose(-1, -2), u.unsqueeze(-1)).squeeze(-1)
+        KTu = torch.matmul(K_T, u.unsqueeze(-1)).squeeze(-1)
         v = c / (KTu + eps)
 
     # 6. Optimal transport plan → raw Frobenius inner product with S
-    P = u.unsqueeze(-1) * K * v.unsqueeze(-2)
-    return torch.sum(P * S, dim=(-1, -2))
+    return (u * torch.matmul(K * S, v.unsqueeze(-1)).squeeze(-1)).sum(dim=-1)
 
 
 def compute_rematch_matrix(
@@ -130,7 +126,7 @@ def compute_rematch_matrix(
     zeta : int, optional
         Sharpness power applied to dot-product similarities.  Default ``1``.
     sinkhorn_iters : int, optional
-        Number of Sinkhorn alternating projection iterations.  Default ``30``.
+        Number of Sinkhorn alternating projection iterations.  Default ``100``.
     eps : float, optional
         Additive stabilisation constant.  Default ``1e-12``.
     block_size : int, optional

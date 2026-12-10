@@ -21,7 +21,7 @@ from mlipflow.core.single_point import (
     run_chunked_qe_sp,
     run_single_point,
 )
-from mlipflow.data import clean_up, setup_logging
+from mlipflow.data import clean_up
 from mlipflow.data.labeller import relabel_configs
 from mlipflow.data.llpr import (
     DEFAULT_CALIBRATION_DELTAS,
@@ -46,6 +46,7 @@ from mlipflow.strategies.structure_generators import (
     OPTGen,
     StructureGenStrategy,
 )
+from mlipflow.utils._helpers import _as_path_list, get_fixed_atom_mask
 from mlipflow.utils.path_factory import resolve_step_path
 
 if TYPE_CHECKING:
@@ -58,7 +59,6 @@ else:
     QChemStrategy = Any
     MLIPStrategy = Any
 
-setup_logging()
 logger = logging.getLogger(__name__)
 #####################################################
 
@@ -248,7 +248,7 @@ def switch_to_neb_generation(state: EnsembleState) -> EnsembleState:
     """Switch from OPT to NEB generation."""
     logger.info("Switching from OPT to NEB generation")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("neb__mlip_gen", {})
     neb_params = calc_kwargs.get("neb__structure_gen_params", {})
     new_strategy = NEBGen(params=neb_params)
@@ -267,7 +267,7 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
     """
     logger.info("Switching state strategy from OPT back to MD for path-sampling")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("neb__mlip_gen", {})
     sampling_kwargs = calc_kwargs.get("initial_sampling", {})
     sel_kwargs = calc_kwargs.get("uncertainty_selection", {})
@@ -276,7 +276,7 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
 
     uq_threshold = sampling_kwargs.get(
         "uq_threshold",
-        sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold", None)),
+        sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold")),
     )
     uq_key = sampling_kwargs.get(
         "uq_key", sel_kwargs.get("uq_key", calc_kwargs.get("uq_key", "MACE_max_uq_p90"))
@@ -303,7 +303,7 @@ def switch_to_opt_generation(state: EnsembleState) -> EnsembleState:
     """
     logger.info("Switching state strategy from MD to OPT geometry optimization")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("opt__mlip_gen", {})
     opt_params = calc_kwargs.get(
         "opt__structure_gen_params", {"fmax": 0.005, "steps": 250}
@@ -393,7 +393,9 @@ def run_dft_sp(state: EnsembleState) -> EnsembleState:
     finally:
         logger.debug("Cleaning up DFT calculation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after DFT-SP")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(ConfigSet(existing_outfiles), msg="after DFT-SP")
 
     return {
         **state,
@@ -474,8 +476,6 @@ def run_dft_sp_chunked(state: EnsembleState) -> EnsembleState:
             dftd3=dft_kwargs.get("dftd3", False),
             ecut_eV=dft_kwargs.get("ecut_eV", 450),
             chunk_size=dft_kwargs.get("chunk_size", 50),
-            #    max_time=dft_kwargs.get("max_time", "01:30:00"),
-            #    job_name=dft_kwargs.get("job_name", "QE_"),
             keep_info_keys=dft_kwargs.get(
                 "keep_info_keys", ["DFT_energy", "slab", "species"]
             ),
@@ -486,7 +486,9 @@ def run_dft_sp_chunked(state: EnsembleState) -> EnsembleState:
         logger.error(f"DFT calculation failed: {e!s}")
         raise RuntimeError(f"DFT calculation failed: {e!s}") from e
     finally:
-        _log_config_counts(ConfigSet(outfile), msg="after chunked DFT-SP")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(ConfigSet(existing_outfiles), msg="after chunked DFT-SP")
 
     return {
         **state,
@@ -651,7 +653,9 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
     finally:
         logger.debug("Cleaning up MLIP calculation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after MLIP-SP")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(ConfigSet(existing_outfiles), msg="after MLIP-SP")
 
     return {
         **state,
@@ -715,15 +719,6 @@ def assess_n_select(state: EnsembleState) -> EnsembleState:
         "outfile": [test_file],
         "step_counter": step_counter + 1,
     }
-
-
-def _as_path_list(value: str | list[str] | None) -> list[str]:
-    """Normalize an optional file path or list of file paths to a list of strings."""
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value]
-    return list(value)
 
 
 def _resolve_uq_file(state: EnsembleState) -> str | None:
@@ -1061,7 +1056,6 @@ def _run_structure_generation_logic(
     energy_key = f"last_op__{op_name}_energy"
     force_key = f"last_op__{op_name}_forces"
 
-    # current_files = state["configs"]
     current_iter = state.get("iteration", 0)
     step_counter = state.get("step_counter", 1)
 
@@ -1147,7 +1141,11 @@ def _run_structure_generation_logic(
     finally:
         logger.debug("Cleaning up structure generation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after structure generation")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(
+                ConfigSet(existing_outfiles), msg="after structure generation"
+            )
 
     return {
         **state,
@@ -1171,12 +1169,7 @@ def _resolve_active_rattle_indices(
         idx = np.arange(n_atoms, dtype=int)
 
     if atoms.constraints:
-        fixed_mask = np.zeros(n_atoms, dtype=bool)
-        for constraint in atoms.constraints:
-            if hasattr(constraint, "index"):
-                fixed_mask[constraint.index] = True
-            elif hasattr(constraint, "get_indices"):
-                fixed_mask[constraint.get_indices()] = True
+        fixed_mask = get_fixed_atom_mask(atoms)
         return idx[~fixed_mask[idx]]
 
     return idx

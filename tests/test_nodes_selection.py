@@ -411,7 +411,7 @@ def test_run_config_uncertainty_selection_device_cap_and_zero_byte_idempotency(
             res_zero = run_config_uncertainty_selection(state_zero)
             mock_skip.assert_not_called()
             assert res_zero["selected_count"] == 0
-            assert res_zero["configs"] == [str(zero_out)]
+            assert Path(res_zero["configs"][0]).resolve() == zero_out.resolve()
     finally:
         os.chdir(cwd)
 

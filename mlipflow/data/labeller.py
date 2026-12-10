@@ -4,14 +4,11 @@ import logging
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
-from wfl.configset import ConfigSet, OutputSpec
-
-from mlipflow.data import setup_logging
+from wfl.configset import ConfigSet
 
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -61,11 +58,12 @@ class GaussianCMLabeller:
         # Precompute reference matrix blocks and topologies
         self.ref_blocks: dict[str, RefData] = {}
         for label, atoms in references.items():
-            cm = self._compute_full_cm(atoms)
+            dist_mat = self._get_distance_matrix(atoms)
+            cm = self._compute_full_cm(atoms, dist_mat=dist_mat)
             self.ref_blocks[label] = {
                 "isomer_block": self._get_isomer_block(cm),
                 "reaction_block": self._get_reaction_block(cm),
-                "topology": self._get_topology(atoms),
+                "topology": self._get_topology(atoms, dist_mat=dist_mat),
             }
 
     def _get_indices(self, idx, size: int) -> np.ndarray:
@@ -73,10 +71,17 @@ class GaussianCMLabeller:
             return np.arange(*idx.indices(size))
         return np.array(idx)
 
-    def _get_topology(self, atoms: Atoms) -> tuple:
+    @staticmethod
+    def _get_distance_matrix(atoms: Atoms) -> np.ndarray:
         dist_mat = atoms.get_all_distances(mic=True)
-
         np.fill_diagonal(dist_mat, np.inf)
+        return dist_mat
+
+    def _get_topology(
+        self, atoms: Atoms, dist_mat: np.ndarray | None = None
+    ) -> tuple:
+        if dist_mat is None:
+            dist_mat = self._get_distance_matrix(atoms)
 
         # Check for H2 formation
         if len(self.idx_h_arr) >= 2:
@@ -91,11 +96,13 @@ class GaussianCMLabeller:
 
         return tuple(sorted(set(bonded_org_global_indices)))
 
-    def _compute_full_cm(self, atoms: Atoms) -> np.ndarray:
+    def _compute_full_cm(
+        self, atoms: Atoms, dist_mat: np.ndarray | None = None
+    ) -> np.ndarray:
         numbers = atoms.get_atomic_numbers()
-        dist_mat = atoms.get_all_distances(mic=True)
+        if dist_mat is None:
+            dist_mat = self._get_distance_matrix(atoms)
 
-        np.fill_diagonal(dist_mat, np.inf)
         z_grid = numbers[:, np.newaxis] * numbers[np.newaxis, :]
         cm = z_grid / dist_mat
 
@@ -164,7 +171,8 @@ class GaussianCMLabeller:
         return best_label
 
     def match_by_topology(self, atoms: Atoms) -> str:
-        frame_topology = self._get_topology(atoms)
+        dist_mat = self._get_distance_matrix(atoms)
+        frame_topology = self._get_topology(atoms, dist_mat=dist_mat)
 
         if frame_topology == ("H2_gas",):
             return "unknown"
@@ -178,7 +186,7 @@ class GaussianCMLabeller:
         if not valid_refs:
             return "unknown"
 
-        cm_frame = self._compute_full_cm(atoms)
+        cm_frame = self._compute_full_cm(atoms, dist_mat=dist_mat)
         isomer_block = self._get_isomer_block(cm_frame)
 
         current_label = atoms.info.get(self.label_key)
@@ -212,14 +220,15 @@ class GaussianCMLabeller:
     def evaluate_frame(
         self, atoms: Atoms, use_topology: bool = False
     ) -> dict[str, Any]:
-        cm_frame = self._compute_full_cm(atoms)
+        dist_mat = self._get_distance_matrix(atoms)
+        cm_frame = self._compute_full_cm(atoms, dist_mat=dist_mat)
         isomer_block = self._get_isomer_block(cm_frame)
 
         results = {"similarities": {}, "probabilities": {}}
         total_sim = 0.0
 
         if use_topology:
-            frame_topology = self._get_topology(atoms)
+            frame_topology = self._get_topology(atoms, dist_mat=dist_mat)
             results["topology"] = frame_topology
 
             for label, ref_data in self.ref_blocks.items():
@@ -256,7 +265,7 @@ def relabel_configs(
     label_key: str = "species",
     use_topology: bool = True,
     **kwargs: Any,
-) -> OutputSpec:
+) -> tuple[list[Atoms], list[Atoms]]:
     """
     Relabels the configurations in a ConfigSet using GaussianCMLabeller.
 
@@ -264,11 +273,11 @@ def relabel_configs(
     ----------
     in_file : str
         Path to the input file containing configurations.
-    references : str
+    reference_configs : str
         Path to the reference configurations file.
     label_key : str, default 'species'
         The key in atoms.info to store the label.
-    use_topology : bool, default False
+    use_topology : bool, default True
         Whether to use topology-based matching instead of Gaussian-based matching.
     **kwargs : dict
         Additional arguments for GaussianCMLabeller.
@@ -283,19 +292,19 @@ def relabel_configs(
 
     Returns
     -------
-    Tuple[list[Atoms], list[Atoms]]
+    tuple[list[Atoms], list[Atoms]]
         A tuple containing the known and unknown configurations.
     """
     logger.info(f"Starting {label_key} label check...")
 
-    references = {at.info[label_key]: at for at in list(ConfigSet(reference_configs))}
+    references = {at.info[label_key]: at for at in ConfigSet(reference_configs)}
 
     known_configs = []
     unknown_configs = []
 
     labeller = GaussianCMLabeller(references, **kwargs)
 
-    for at in list(ConfigSet(in_file)):
+    for at in ConfigSet(in_file):
         if use_topology:
             new_label = labeller.match_by_topology(at)
         else:

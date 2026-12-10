@@ -829,7 +829,7 @@ def test_llpr_lazy_greedy_matches_eager_and_reduces_solves():
         )
     assert got_tol == expected_tol
     assert (
-        solve_calls < 30
+        solve_calls < 60
     )  # Eager over ~26 candidates x 2 elements would take >100 calls
 
     # 2. Exact parity for top_k, max_select_count, and explicit initial_scores

@@ -2,13 +2,37 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import expyre
 import numpy as np
 from expyre.resources import Resources
 from wfl.autoparallelize import RemoteInfo
 
+if TYPE_CHECKING:
+    from ase import Atoms
+
 expyre.config.init(root_dir=str(Path.cwd()))
+
+
+def _as_path_list(value: str | list[str] | None) -> list[str]:
+    """Normalize an optional file path or list of file paths to a list of strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+def get_fixed_atom_mask(atoms: Atoms) -> np.ndarray:
+    """Return a boolean mask of length ``len(atoms)`` marking constrained atoms."""
+    fixed_mask = np.zeros(len(atoms), dtype=bool)
+    for constraint in atoms.constraints:
+        if hasattr(constraint, "index"):
+            fixed_mask[constraint.index] = True
+        elif hasattr(constraint, "get_indices"):
+            fixed_mask[constraint.get_indices()] = True
+    return fixed_mask
 
 
 def find_robust_elbow(distances: list[float], start_idx: int = 20) -> int:

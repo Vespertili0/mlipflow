@@ -4,7 +4,6 @@ import logging
 
 from langgraph.graph import END, START, StateGraph
 
-from mlipflow.data import setup_logging
 from mlipflow.graphflow.nodes import (
     EnsembleState,
     assess_n_select,
@@ -28,7 +27,6 @@ from mlipflow.graphflow.nodes import (
     validate_llpr_artefact,
 )
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 

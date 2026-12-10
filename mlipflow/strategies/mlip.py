@@ -325,7 +325,7 @@ class MACEModel(MLIPStrategy):
             ref_property_prefix (str): Prefix for reference properties. Defaults to 'DFT_'.
             seed (int): Random seed. Defaults to 123.
             restart (bool): Whether to restart from latest. Defaults to False.
-            n_cores (int): Number of cores. Defaults to 128.
+            n_cores (int): Number of cores. Defaults to 64.
             max_time (str): Maximum time for job. Defaults to '10:00:00'.
 
         Returns:
@@ -347,8 +347,6 @@ class MACEModel(MLIPStrategy):
             mace_name=self.mlip_name,
             mace_fit_params=mace_params,
             ref_property_prefix=ref_property_prefix,
-            #    run_dir=run_dir,
-            #    valid_configs=ConfigSet(valid_configs),
             remote_info=prepare_remote(
                 max_time=max_time,
                 n_cores=n_cores,
@@ -466,7 +464,6 @@ class GAPModel(MLIPStrategy):
         """
         in_config = ConfigSet(in_file)
 
-        # gap_params = prep_params(Zs=Zs, length_scales=length_scales, GAP_mlipflow=params)
         gap_params = self._get_multistage_params()
         multi_gap_fit(
             fitting_configs=in_config,

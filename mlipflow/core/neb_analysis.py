@@ -19,12 +19,11 @@ from ase.io import read
 from ase.utils.forcecurve import fit_raw
 from wfl.configset import ConfigSet
 
-from mlipflow.data import setup_logging
+from mlipflow.utils._helpers import get_fixed_atom_mask
 
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -133,13 +132,7 @@ class NEBAnalysis:
         fmax_list = []
         # --- Constraint Handling & fmax Calculation ---
         for i, atoms in enumerate(images):
-            # Build the boolean mask manually for ASE constraints
-            fixed_mask = np.zeros(len(atoms), dtype=bool)
-            for constraint in atoms.constraints:
-                if hasattr(constraint, "index"):
-                    fixed_mask[constraint.index] = True
-                elif hasattr(constraint, "get_indices"):
-                    fixed_mask[constraint.get_indices()] = True
+            fixed_mask = get_fixed_atom_mask(atoms)
             # Clean the forces: zero out forces on constrained atoms
             current_f = F_raw[i].copy()
             current_f[fixed_mask] = 0.0
@@ -207,7 +200,7 @@ class NEBAnalysis:
         # 3. Plotting
         show_plot = ax is None
         if show_plot:
-            fig, ax = plt.subplots(figsize=(8, 5))
+            _fig, ax = plt.subplots(figsize=(8, 5))
 
         if x_coords is None:
             x_coords = list(range(len(images)))

@@ -14,7 +14,6 @@ from ase.io import write
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet, OutputSpec
 
-from mlipflow.data import setup_logging
 from mlipflow.data.llpr import PerElementLLPR
 from mlipflow.data.processing import check_maxforce_and_cleanarrays
 
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
 
     from mlipflow.strategies.mlip import MACEModel
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 _VALID_SPLIT_MODES = ("stratified_random", "random")

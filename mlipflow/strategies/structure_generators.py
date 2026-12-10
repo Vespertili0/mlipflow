@@ -10,15 +10,9 @@ from wfl.configset import ConfigSet, OutputSpec
 from wfl.generate.neb import NEB as run_neb
 
 from mlipflow.adapters.wflio import ForceCheck
-
-# from wfl.generate.md import md as run_md
 from mlipflow.core.md_nvt import md as run_md
-
-# from wfl.generate.optimize import optimize as optimize
 from mlipflow.core.relaxation_fire import optimise
-from mlipflow.data import setup_logging
 
-setup_logging()
 logger = logging.getLogger(__name__)
 #####################################################################
 

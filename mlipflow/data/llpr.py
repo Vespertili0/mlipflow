@@ -13,7 +13,7 @@ import torch
 from scipy.stats import spearmanr
 from wfl.configset import ConfigSet
 
-from mlipflow.data.io import setup_logging
+from mlipflow.utils._helpers import get_fixed_atom_mask
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from ase.calculators.calculator import Calculator
     from mace.calculators import MACECalculator
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 DEFAULT_LAMBDA_GRID: tuple[float, ...] = (1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)
@@ -181,12 +180,7 @@ class PerElementLLPR:
             idx = np.arange(n_atoms, dtype=int)
 
         if exclude_fixed and atoms.constraints:
-            fixed_mask = np.zeros(n_atoms, dtype=bool)
-            for constraint in atoms.constraints:
-                if hasattr(constraint, "index"):
-                    fixed_mask[constraint.index] = True
-                elif hasattr(constraint, "get_indices"):
-                    fixed_mask[constraint.get_indices()] = True
+            fixed_mask = get_fixed_atom_mask(atoms)
             active_idx = idx[~fixed_mask[idx]]
             if len(active_idx) > 0:
                 return active_idx
@@ -951,21 +945,25 @@ class PerElementLLPR:
         all_nums = np.concatenate(cached_nums)
         unique_z = np.unique(all_nums)
         struct_max_errs = np.asarray(struct_max_errs_list, dtype=np.float64)
+        all_descs_t = torch.as_tensor(
+            np.concatenate(cached_descs, axis=0),
+            dtype=torch.float64,
+            device=self.device,
+        )
+        config_splits = np.cumsum([len(n) for n in cached_nums[:-1]])
 
         # Tune shared lambda_reg by atom-count-weighted mean per-element Spearman rho
         best_lambda = self.lambda_reg
         best_rho = -np.inf
+        best_raw_flat: np.ndarray | None = None
         lambda_grid = (
             list(tune_lambdas) if tune_lambdas is not None else [self.lambda_reg]
         )
 
         for lam in lambda_grid:
             self._factorize(lam)
-            raw_flat = np.concatenate(
-                [
-                    self._score_feature_array(d, n)
-                    for d, n in zip(cached_descs, cached_nums)
-                ]
+            raw_flat = self._score_feature_tensor(
+                all_descs_t, all_nums, self.cholesky_factors
             )
             rho_sum = 0.0
             w_sum = 0
@@ -986,13 +984,22 @@ class PerElementLLPR:
             if np.isfinite(score_rho) and score_rho > best_rho:
                 best_rho = score_rho
                 best_lambda = float(lam)
+                best_raw_flat = raw_flat
 
-        # Finalize Cholesky factors at best_lambda and cache raw scores once
+        # Finalize Cholesky factors at best_lambda and reuse cached raw scores when available
         self._factorize(best_lambda)
-        raw_per_config = [
-            self._score_feature_array(d, n) for d, n in zip(cached_descs, cached_nums)
-        ]
-        raw_atom_flat = np.concatenate(raw_per_config)
+        raw_atom_flat = (
+            best_raw_flat
+            if best_raw_flat is not None
+            else self._score_feature_tensor(
+                all_descs_t, all_nums, self.cholesky_factors
+            )
+        )
+        raw_per_config = (
+            list(np.split(raw_atom_flat, config_splits))
+            if len(cached_nums) > 1
+            else [raw_atom_flat]
+        )
 
         spearman_by_z: dict[int, float] = {}
         for z in unique_z:
