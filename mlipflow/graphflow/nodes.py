@@ -965,6 +965,39 @@ def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
     }
 
 
+def _hydrate_element_metrics(state: EnsembleState) -> dict | None:
+    """Return per-element metrics from state, else from the saved LLPR artefact.
+
+    Zero-selection iterations (and resumed runs that skip selection through its
+    on-disk idempotency guard) reach convergence checking without
+    ``state["element_metrics"]``; the calibrated artefact still carries them.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    dict or None
+        Element metrics keyed by atomic number, or ``None`` if unavailable.
+    """
+    metrics = state.get("element_metrics")
+    if metrics:
+        return metrics
+    uq_file = _resolve_uq_file(state)
+    if uq_file is None:
+        return None
+    uq_path = Path(uq_file)
+    if not uq_path.exists() or uq_path.stat().st_size == 0:
+        return None
+    loaded = PerElementLLPR.load(str(uq_path), device="cpu").element_metrics
+    if loaded:
+        logger.info("Hydrated element_metrics from LLPR artefact %s.", uq_path)
+        return loaded
+    return None
+
+
 def run_convergence_check(
     state: EnsembleState, *, require_model_file: bool = True
 ) -> EnsembleState:
@@ -1006,8 +1039,9 @@ def run_convergence_check(
             return {**state}
 
     conv_kwargs = state.get("calculation_kwargs", {}).get("convergence", {})
+    element_metrics = _hydrate_element_metrics(state)
     converged, report = evaluate_element_convergence(
-        element_metrics=state.get("element_metrics"),
+        element_metrics=element_metrics,
         max_element_mae=conv_kwargs.get("max_element_mae"),
         max_element_p90=conv_kwargs.get("max_element_p90"),
         max_element_max_err=conv_kwargs.get("max_element_max_err"),
@@ -1016,7 +1050,10 @@ def run_convergence_check(
     )
     log_convergence_table(report, iteration=state.get("iteration"))
 
-    return {**state, "converged": converged, "convergence_report": report}
+    result = {**state, "converged": converged, "convergence_report": report}
+    if element_metrics and not state.get("element_metrics"):
+        result["element_metrics"] = element_metrics
+    return result
 
 
 def _run_structure_generation_logic(
@@ -1662,6 +1699,13 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
     # Clean and standardise configurations
     mlip = state["mlip_strategy"]
     calc_type = getattr(state.get("structure_gen_strategy"), "calc_prefix", "opt")
+    gen_kwargs = state.get("calculation_kwargs", {}).get("mlip_gen", {})
+    active_prefix = mlip.active_prefix(
+        dispersion=gen_kwargs.get("dispersion", True),
+        record_raw_mace=gen_kwargs.get("record_raw_mace", True),
+    )
+    if not isinstance(active_prefix, str):
+        active_prefix = None
     atoms_list = list(ConfigSet(current_files))
     atoms_list = check_maxforce_and_cleanarrays(
         in_file=atoms_list,
@@ -1669,6 +1713,7 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
         mlip_prefix=mlip.mlip_prefix,
         calc=calc_type,
         max_force=max_force,
+        target_prefix=active_prefix,
     )
 
     num_structures = len(atoms_list)

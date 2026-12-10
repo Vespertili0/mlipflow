@@ -16,6 +16,7 @@ from wfl.calculators.wfl_fileio_calculator import WFLFileIOCalculator
 from wfl.generate.md.abort_base import AbortSimBase
 
 from mlipflow.data.llpr import PerElementLLPR, uq_scope_signature
+from mlipflow.utils._helpers import get_fixed_atom_mask
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -432,6 +433,24 @@ class MACELLPRCalculator(Calculator):
             target.info.pop(f"{self.prefix}{suffix}", None)
         target.arrays.pop(f"{self.prefix}atom_uq", None)
 
+    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+        """Extend ASE's state comparison with ``FixAtoms`` masks, which it ignores.
+
+        A changed constraint set alters the atoms scored for UQ without moving
+        them, so cached UQ must be invalidated.
+        """
+        changes = list(super().check_state(atoms, tol=tol))
+        if (
+            self.compute_uq
+            and self.exclude_fixed
+            and self.atoms is not None
+            and not np.array_equal(
+                get_fixed_atom_mask(atoms), get_fixed_atom_mask(self.atoms)
+            )
+        ):
+            changes.append("constraints")
+        return changes
+
     def _attach_cached_uq(self, target: Atoms) -> None:
         """Attach cached UQ arrays and info metadata onto ``target`` without aliasing."""
         if self._cached_uq_payload is None:
@@ -474,6 +493,15 @@ class MACELLPRCalculator(Calculator):
                 self._clear_owned_uq_fields(atoms)
         elif self._cached_dual_payload is None:
             self._cached_dual_payload = {"info": {}, "arrays": {}}
+
+        if not system_changes and self._cached_uq_payload is not None:
+            cached_scope = self._cached_uq_payload.get("info", {}).get(
+                f"{self.prefix}uq_scope"
+            )
+            if cached_scope is not None and cached_scope != uq_scope_signature(
+                self.atoms, self.atom_indices, self.exclude_fixed
+            ):
+                self._cached_uq_payload = None
 
         eval_props = list(properties)
         if "forces" in eval_props and "energy" not in eval_props:

@@ -1011,6 +1011,91 @@ def test_setup_logging_switches_to_requested_file(tmp_path):
             pkg_logger.addHandler(h)
 
 
+def test_run_convergence_check_hydrates_metrics_from_artefact(tmp_path):
+    """Verify zero-selection iterations read element_metrics from the saved calibration."""
+    from mlipflow.graphflow.nodes import run_convergence_check
+
+    uq_pt = tmp_path / "pot_v0_llpr.pt"
+    uq_pt.write_text("pt", encoding="utf-8")
+    metrics = {1: {"n_atoms": 2, "mae": 0.01, "p90": 0.02, "max_err": 0.03}}
+    stub = MagicMock()
+    stub.element_metrics = metrics
+    state = EnsembleState(
+        configs=["in.xyz"], calculation_kwargs={}, selected_count=0, uq_file=str(uq_pt)
+    )
+    with patch.object(PerElementLLPR, "load", return_value=stub):
+        res = run_convergence_check(state, require_model_file=False)
+    assert res["element_metrics"] == metrics
+    assert "missing or empty" not in str(res["convergence_report"])
+
+
+def test_run_convergence_check_without_artefact_reports_missing_metrics():
+    """Verify absent metrics and artefact still degrade to a non-converged report."""
+    from mlipflow.graphflow.nodes import run_convergence_check
+
+    res = run_convergence_check(
+        EnsembleState(configs=["in.xyz"], calculation_kwargs={}),
+        require_model_file=False,
+    )
+    assert res["converged"] is False
+    assert "element_metrics" not in res
+
+
+def test_rematch_passes_active_prefix_to_cleanup(tmp_path):
+    """Verify rematch cleanup targets the active prefix so raw MACE_* keys survive."""
+    from mlipflow.graphflow.nodes import run_rematch_basin_collapse
+
+    mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")
+    state = EnsembleState(configs=["in.xyz"], mlip_strategy=mlip)
+    with (
+        patch("mlipflow.graphflow.nodes.ConfigSet", return_value=[]),
+        patch(
+            "mlipflow.graphflow.nodes.check_maxforce_and_cleanarrays", return_value=[]
+        ) as clean,
+    ):
+        run_rematch_basin_collapse(state)
+    assert clean.call_args.kwargs["target_prefix"] == "MACED3_"
+
+
+def test_setup_logging_implicit_file_oserror_and_host_logging(tmp_path, monkeypatch):
+    """Verify implicit file logging never raises and yields to host root handlers."""
+    pkg_logger = logging.getLogger("mlipflow")
+    orig_handlers = list(pkg_logger.handlers)
+    root = logging.getLogger()
+    try:
+        for h in list(pkg_logger.handlers):
+            pkg_logger.removeHandler(h)
+
+        bad_log = tmp_path / "missing_dir" / "LOG.log"
+        monkeypatch.setenv("MLIPFLOW_LOG_FILE", str(bad_log))
+        setup_logging()  # implicit: must not raise
+        assert not any(
+            getattr(h, "_mlipflow_file_handler", False) for h in pkg_logger.handlers
+        )
+        with pytest.raises(FileNotFoundError, match="missing_dir"):
+            setup_logging(log_file=bad_log)  # explicit: still raises
+        monkeypatch.delenv("MLIPFLOW_LOG_FILE")
+
+        host = logging.StreamHandler()
+        root.addHandler(host)
+        try:
+            for h in list(pkg_logger.handlers):
+                pkg_logger.removeHandler(h)
+            monkeypatch.chdir(tmp_path)
+            setup_logging()
+            assert not any(
+                getattr(h, "_mlipflow_file_handler", False) for h in pkg_logger.handlers
+            )
+        finally:
+            root.removeHandler(host)
+    finally:
+        for h in list(pkg_logger.handlers):
+            h.close()
+            pkg_logger.removeHandler(h)
+        for h in orig_handlers:
+            pkg_logger.addHandler(h)
+
+
 def test_validate_llpr_artefact(tmp_path):
     """Verify validate_llpr_artefact resolves uq_file and rejects missing or 0-byte artefacts."""
     mlip = MACEModel(mlip_name=str(tmp_path / "pot_v0"), run_mode="local")

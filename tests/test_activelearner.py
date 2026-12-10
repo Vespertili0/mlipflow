@@ -576,3 +576,20 @@ def test_run_active_learning_loop_convergence_gate_and_zero_selection_shortcut(
         "failing_elements"
     ] == ["O"]
     assert "NOT CONVERGED" in "\n".join(r.message for r in caplog.records)
+
+
+def test_check_convergence_lifts_top_level_element_metrics():
+    """Verify top-level metrics reach the convergence check when ensemble_state lacks them."""
+    from unittest.mock import patch
+
+    from mlipflow.graphflow.activelearner import check_convergence
+
+    metrics = {1: {"n_atoms": 2, "mae": 0.01, "p90": 0.02, "max_err": 0.03}}
+    state = {"ensemble_state": {"configs": []}, "element_metrics": metrics}
+    with patch(
+        "mlipflow.graphflow.activelearner.run_convergence_check",
+        side_effect=lambda es, **_k: {**es, "converged": True},
+    ) as check:
+        out = check_convergence(state)
+    assert check.call_args.args[0]["element_metrics"] == metrics
+    assert out["converged"] is True

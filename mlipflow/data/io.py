@@ -10,6 +10,38 @@ from pathlib import Path
 from ase.io import read, write
 
 
+def _make_file_handler(
+    target_log: Path, formatter: logging.Formatter, *, explicit: bool
+) -> logging.FileHandler | None:
+    """Create the ``mlipflow`` file handler, tolerating unusable implicit defaults.
+
+    An implicit (default) log file is skipped when the host application already
+    configured root logging or when the location is not writable. Explicit paths
+    always raise on failure.
+    """
+    if not explicit:
+        if logging.getLogger().handlers and not any(
+            type(h).__name__ == "LogCaptureHandler"
+            for h in logging.getLogger().handlers
+        ):
+            return None
+        try:
+            handler = logging.FileHandler(str(target_log), mode="a")
+        except OSError as exc:
+            print(  # noqa: T201
+                f"mlipflow: log file {str(target_log)!r} unavailable ({exc}); "
+                "continuing without file logging.",
+                file=sys.stderr,
+            )
+            return None
+    else:
+        handler = logging.FileHandler(str(target_log), mode="a")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(formatter)
+    handler._mlipflow_file_handler = True  # type: ignore[attr-defined]
+    return handler
+
+
 def setup_logging(
     log_file: str | Path | None = None, console_level: int = logging.INFO
 ) -> logging.Logger:
@@ -37,11 +69,11 @@ def setup_logging(
                 handler.close()
                 existing_file_handlers.remove(handler)
     if not existing_file_handlers:
-        file_handler = logging.FileHandler(str(target_log), mode="a")
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(formatter)
-        file_handler._mlipflow_file_handler = True  # type: ignore[attr-defined]
-        pkg_logger.addHandler(file_handler)
+        file_handler = _make_file_handler(
+            target_log, formatter, explicit=log_file is not None
+        )
+        if file_handler is not None:
+            pkg_logger.addHandler(file_handler)
 
     has_stream_handler = any(
         getattr(h, "_mlipflow_stream_handler", False) for h in pkg_logger.handlers

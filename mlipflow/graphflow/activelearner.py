@@ -182,7 +182,11 @@ def check_convergence(state: ActiveLearningFlow) -> ActiveLearningFlow:
             updated["element_metrics"] = es["element_metrics"]
         return updated
 
-    updated_es = run_convergence_check(es, require_model_file=False)
+    es_for_check = es
+    if not es.get("element_metrics") and state.get("element_metrics"):
+        es_for_check = {**es, "element_metrics": state["element_metrics"]}
+
+    updated_es = run_convergence_check(es_for_check, require_model_file=False)
     updated = {
         **state,
         "ensemble_state": updated_es,

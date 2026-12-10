@@ -790,3 +790,17 @@ def test_uq_key_to_delta_field_and_force_check_key_validation():
         uq_key_to_delta_field("MACE_max_uq_p95")
     with pytest.raises(ValueError, match="Unsupported uq_key"):
         ForceCheck(threshold=1.0, uq_threshold=0.1, uq_key="MACE_max_uq_p95")
+
+
+def test_macellpr_check_state_detects_constraint_change():
+    """Verify FixAtoms changes on unmoved atoms invalidate cached state."""
+    from ase.constraints import FixAtoms
+
+    at = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+    calc = MACELLPRCalculator(model_paths="x.model", uq_file=None, compute_uq=True)
+    calc.atoms = at.copy()
+    assert "constraints" not in calc.check_state(at)
+    at.set_constraint(FixAtoms(indices=[0]))
+    assert "constraints" in calc.check_state(at)
+    calc.exclude_fixed = False
+    assert "constraints" not in calc.check_state(at)

@@ -70,17 +70,28 @@ def _validate_md_uq_bound(calculator, uq_key: str) -> None:
     )
     delta = kwargs.get(delta_key, default_delta)
     if delta is None:
+        hint = (
+            " Consider uq_key='MACE_max_uq' (primary bound)."
+            if delta_key == "p90_delta"
+            else ""
+        )
         raise ValueError(
             f"MD uncertainty key {uq_key!r} requires a delta that the calculator "
-            "does not define."
+            f"does not define.{hint}"
         )
     llpr = PerElementLLPR.load(uq_file, device="cpu")
     try:
         llpr.get_calibration(delta)
     except KeyError as exc:
+        hint = (
+            " Consider uq_key='MACE_max_uq' (primary bound)."
+            if delta_key == "p90_delta"
+            else ""
+        )
         raise ValueError(
             f"MD uncertainty key {uq_key!r} needs calibration delta={delta}, which is "
             f"absent from {uq_file!r}. Set uq_key to a calibrated bound or recalibrate."
+            f"{hint}"
         ) from exc
 
 
