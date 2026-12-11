@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from mlipflow.utils._helpers import (
     find_robust_elbow,
+    get_fixed_atom_mask,
     prepare_remote,
     time_str_to_seconds,
 )

@@ -56,7 +56,7 @@ class TestBasinCollapseValidation:
 
         state = EnsembleState(configs=["input.xyz"], mlip_strategy=mlip_mock)
 
-        with patch("mace.calculators.MACECalculator"):
+        with patch("mlipflow.graphflow.nodes.MACECalculator"):
             result = run_rematch_basin_collapse(state)
 
         assert result["configs"] == ["input.xyz"]
@@ -73,7 +73,7 @@ class TestBasinCollapseOrchestration:
     @patch("mlipflow.graphflow.nodes.OutputSpec")
     @patch("mlipflow.graphflow.nodes.resolve_step_path")
     @patch("mlipflow.data.rematch.species_chunked_louvain_clustering")
-    @patch("mace.calculators.MACECalculator")
+    @patch("mlipflow.graphflow.nodes.MACECalculator")
     @patch("mlipflow.graphflow.nodes.ConfigSet")
     def test_delegates_to_clustering(
         self,
@@ -356,6 +356,14 @@ class TestHelpers:
         at.info["MACE_energy"] = 42.0
         assert _get_energy(at, "MACE_") == 42.0
 
+    def test_get_energy_prefers_maced3_over_mace(self):
+        """MACED3_energy should take priority over MACE_energy for basin ranking."""
+        at = Atoms("H", positions=[[0, 0, 0]])
+        at.info["MACE_energy"] = -10.0
+        at.info["MACED3_energy"] = -11.2
+        assert _get_energy(at, "MACE_") == -11.2
+        assert _get_energy(at, "MACE") == -11.2
+
     def test_get_energy_fallback_to_inf(self):
         """Missing energy should return inf."""
         at = Atoms("H", positions=[[0, 0, 0]])
@@ -380,3 +388,67 @@ class TestHelpers:
         a = _make_atoms(1.0)
         b = _make_atoms(1.0)
         assert _get_sort_key(a, "MACE_") == _get_sort_key(b, "MACE_")
+
+    @patch("mlipflow.data.rematch.compute_rematch_matrix")
+    @patch("mlipflow.data.gmm.compute_descriptors")
+    def test_sparse_graph_matches_dense_louvain(self, mock_compute_desc, mock_rematch):
+        """Sparse upper-triangular edge construction matches dense nx.from_numpy_array."""
+        import networkx as nx
+        import numpy as np
+
+        atoms_list = [
+            _make_atoms(0.0, species="S", position=[[0, 0, i]]) for i in range(6)
+        ]
+        # Set energies so clusters 0-1-2, 3-4, and singleton 5 all participate
+        energies = [1.02, 1.00, 1.01, 2.05, 2.04, 3.00]
+        for at, e in zip(atoms_list, energies, strict=False):
+            at.info["energy"] = e
+
+        mock_compute_desc.return_value = (torch.ones(6, 2, 4), torch.ones(12, 4))
+        S = torch.tensor(
+            [
+                [1.00, 0.98, 0.96, 0.20, 0.10, 0.05],
+                [0.98, 1.00, 0.97, 0.20, 0.10, 0.05],
+                [0.96, 0.97, 1.00, 0.20, 0.10, 0.05],
+                [0.20, 0.20, 0.20, 1.00, 0.95, 0.10],
+                [0.10, 0.10, 0.10, 0.95, 1.00, 0.10],
+                [0.05, 0.05, 0.05, 0.10, 0.10, 1.00],
+            ],
+            dtype=torch.float32,
+        )
+        mock_rematch.return_value = S
+
+        survivors = species_chunked_louvain_clustering(
+            atoms_list,
+            MagicMock(),
+            "MACE_",
+            "cpu",
+            energy_tol=0.05,
+            network_threshold=0.90,
+            resolution=1.0,
+        )
+
+        # Reference dense graph Louvain
+        S_np = S.numpy()
+        e_arr = np.array(energies)
+        dE = np.abs(e_arr[:, None] - e_arr[None, :])
+        gate = (S_np >= 0.90) & (dE <= 0.05)
+        np.fill_diagonal(gate, False)
+        W = np.zeros((6, 6), dtype=np.float64)
+        idx = gate.nonzero()
+        W[idx] = ((S_np[idx] - 0.90) / 0.10) * np.exp(-dE[idx] / 0.05)
+        comms = nx.community.louvain_communities(
+            nx.from_numpy_array(W), weight="weight", resolution=1.0, seed=42
+        )
+        expected = sorted(
+            [
+                atoms_list[
+                    min(c, key=lambda i: (_get_sort_key(atoms_list[i], "MACE_"), i))
+                ]
+                for c in comms
+            ],
+            key=lambda at: _get_sort_key(at, "MACE_"),
+        )
+        assert [s.info["energy"] for s in survivors] == [
+            e.info["energy"] for e in expected
+        ]

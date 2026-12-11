@@ -8,20 +8,37 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
+import torch
+from mace.calculators import MACECalculator
 from typing_extensions import NotRequired
 from wfl.configset import ConfigSet, OutputSpec
 from wfl.map import map as wfl_map
 
+from mlipflow.adapters.wflio import MACELLPRCalculator
 from mlipflow.core.neb_pairing import create_neb_pairs
-from mlipflow.core.single_point import run_chunked_qe_sp, run_single_point
-from mlipflow.data import clean_up, setup_logging
+from mlipflow.core.single_point import (
+    resolve_calculator_output_prefix,
+    run_chunked_qe_sp,
+    run_single_point,
+)
+from mlipflow.data import clean_up
 from mlipflow.data.labeller import relabel_configs
+from mlipflow.data.llpr import (
+    DEFAULT_CALIBRATION_DELTAS,
+    DEFAULT_LAMBDA_GRID,
+    PerElementLLPR,
+)
 from mlipflow.data.processing import (
     check_maxforce_and_cleanarrays,
     clean_configset_data,
     update_configset_tag,
 )
-from mlipflow.data.selection import select_by_uncertainty, split_configset
+from mlipflow.data.selection import (
+    evaluate_element_convergence,
+    log_convergence_table,
+    select_by_uncertainty,
+    split_configset,
+)
 from mlipflow.data.selector import ConfigurationSelector
 from mlipflow.strategies.structure_generators import (
     MDGen,
@@ -29,6 +46,7 @@ from mlipflow.strategies.structure_generators import (
     OPTGen,
     StructureGenStrategy,
 )
+from mlipflow.utils._helpers import _as_path_list, count_configs, get_fixed_atom_mask
 from mlipflow.utils.path_factory import resolve_step_path
 
 if TYPE_CHECKING:
@@ -41,7 +59,6 @@ else:
     QChemStrategy = Any
     MLIPStrategy = Any
 
-setup_logging()
 logger = logging.getLogger(__name__)
 #####################################################
 
@@ -68,8 +85,12 @@ class EnsembleState(TypedDict):
                 - 'seed': deterministic RNG seed offset by iteration (default: 42)
                 - 'constraints': optional ASE constraints (falls back to initial_sampling.basin_constraints)
                 - 'atom_indices': optional slice/sequence restricting active rattled atoms
-            - 'mlip_sp': kwargs for MLIP single point calculations (e.g. dispersion)
-            - 'mlip_gen': kwargs for MLIP structure generation (e.g. dispersion)
+            - 'mlip_sp': kwargs for MLIP single point calculations (e.g. dispersion, compute_uq;
+                for MACEModel, inherits atom_indices/exclude_fixed/device/primary_delta from
+                uncertainty_selection and uq_file from state when not overridden)
+            - 'mlip_gen': kwargs for MLIP structure generation (e.g. dispersion, compute_uq;
+                for MACEModel, defaults compute_uq=False for OPTGen/NEBGen and True for MDGen,
+                inheriting uq_file and uncertainty_selection settings when compute_uq=True)
             - 'initial_sampling': kwargs for initial sampling nodes
                 - 'basin_constraints': list of constraints for basin sampling, e.g. FixAtoms
                 - 'basin__mlip_gen': kwargs for basin MLIP structure generation (e.g. dispersion)
@@ -83,11 +104,45 @@ class EnsembleState(TypedDict):
                 - 'info_field': info field for histogram selection
                 - 'n_optimal': optimal number of configs (optional)
                 - 'n_max': max configs for optimal N search (optional)
+            - 'llpr_calibration': kwargs for post-fit PerElementLLPR calibration
+                - 'dispersion': whether to evaluate MACE with D3 dispersion during calibration
+                  (default: dft_scf.dftd3 or False, matching dispersion-free DFT)
+                - 'dtype': calculator dtype (default: mlip_sp.dtype or 'float32')
+                - 'device': PyTorch device (default: uncertainty_selection.device, else 'cuda' if available else 'cpu')
+                - 'atom_indices': optional active atom indices (default: uncertainty_selection.atom_indices or None)
+                - 'exclude_fixed': exclude FixAtoms constraints (default: uncertainty_selection.exclude_fixed or True)
+                - 'invariants_only': use invariant MACE descriptors (default: True)
+                - 'lambda_reg': initial ridge regularization (default: 1e-4)
+                - 'deltas': calibration miscoverage levels (default: (0.50, 0.20, 0.10))
+                - 'default_delta': default scoring miscoverage level (default: 0.20)
+                - 'tune_lambdas': lambda sweep grid or None (default: DEFAULT_LAMBDA_GRID)
+                - 'ref_forces_key': reference DFT force array key (default: 'DFT_forces')
+            - 'uncertainty_selection': kwargs for Sequential Batch LLPR selection
+                - 'force_tol_eVA': physical worst-atom error threshold in eV/A (default: 0.10)
+                - 'min_select_count': optional greedy top-K fallback count when n_passing == 0 (default: 0)
+                - 'max_select_count': optional maximum number of structures to select when n_passing > 0 (default: None)
+                - 'atom_indices': optional active atom indices (default: None)
+                - 'exclude_fixed': exclude FixAtoms constraints (default: True)
+                - 'delta': miscoverage level for calibrated selection bounds (default: 0.50)
+                - 'device': PyTorch device (default: 'cuda' if available else 'cpu')
+                - 'dtype': MACECalculator dtype (default: 'float32')
+                - 'element_error_target': target element error gating fallback (default: force_tol_eVA)
+                - 'element_error_metric': metric key ('mae', 'p90', 'max_err') (default: 'p90')
+                - 'use_inline_uq': use pre-populated MACE_max_uq for pre-filtering
+                  (default: True in workflow node; False in standalone select_by_uncertainty)
+            - 'convergence': kwargs for element-wise convergence stopping gate
+                - 'max_element_mae': float or dict[int | str, float] max MAE in eV/A (default: None)
+                - 'max_element_p90': float or dict[int | str, float] max p90 error in eV/A (default: None)
+                - 'max_element_max_err': float or dict[int | str, float] max worst error in eV/A (default: None)
+                - 'require_zero_candidates': require selected_count == 0 (default: False)
             - 'neb_analysis': kwargs for NEB trajectory analysis
                 - 'prefixes': method prefixes for energy/force keys (default: ("MACE", "DFT"))
                 - 'n_frames': frames per NEB pathway (default: None -> single pathway)
                 - 'dpi': figure resolution (default: 150)
                 - 'fmt': output format, e.g. "png", "pdf", "svg" (default: "png")
+                - 'show_uq': overlay per-image LLPR uncertainty when present (default: True)
+                - 'force_tol_eVA': optional horizontal tolerance line on MEP UQ panel
+                  (falls back to uncertainty_selection.force_tol_eVA)
     """
 
     configs: list[str]
@@ -102,7 +157,13 @@ class EnsembleState(TypedDict):
     pre_collapsed_configs: NotRequired[list[str]]
     unknown_configs: NotRequired[list[str]]
     last_training_configs: NotRequired[list[str]]
+    last_test_configs: NotRequired[list[str]]
     model_file: NotRequired[str]
+    uq_file: NotRequired[str]
+    element_metrics: NotRequired[dict[int, dict[str, Any]]]
+    selected_count: NotRequired[int]
+    converged: NotRequired[bool]
+    convergence_report: NotRequired[dict[str, Any]]
 
 
 @dataclass
@@ -130,11 +191,24 @@ def _apply_static_constraints(at: Atoms, constraints: list[Any]) -> Atoms:
     return at
 
 
-def _log_config_counts(configs: ConfigSet, msg: str = "") -> None:
-    """Log the number of configurations in a ConfigSet."""
-    logger.debug(f"...{len(list(configs))} configurations {msg}")
-
-    return
+def _log_config_counts(configs: Any, msg: str = "") -> None:
+    """Log the number of configurations in a ConfigSet or path sequence."""
+    if isinstance(configs, ConfigSet):
+        if configs.items is None:
+            n_configs = 0
+        elif getattr(configs, "_file_loc", "") == "" and (
+            isinstance(configs.items, str | Path)
+            or (
+                isinstance(configs.items, list)
+                and all(isinstance(it, str | Path) for it in configs.items)
+            )
+        ):
+            n_configs = count_configs(configs.items)
+        else:
+            n_configs = len(list(configs))
+    else:
+        n_configs = count_configs(configs)
+    logger.debug(f"...{n_configs} configurations {msg}")
 
 
 def merge_configs(state: EnsembleState) -> EnsembleState:
@@ -169,7 +243,7 @@ def merge_configs(state: EnsembleState) -> EnsembleState:
         for path in (state.get("unknown_configs") or [])
         if Path(path).exists()
         and Path(path).stat().st_size > 0
-        and len(list(ConfigSet(path))) > 0
+        and count_configs(path) > 0
     ]
     if unknown_files:
         logger.info(
@@ -187,7 +261,7 @@ def switch_to_neb_generation(state: EnsembleState) -> EnsembleState:
     """Switch from OPT to NEB generation."""
     logger.info("Switching from OPT to NEB generation")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("neb__mlip_gen", {})
     neb_params = calc_kwargs.get("neb__structure_gen_params", {})
     new_strategy = NEBGen(params=neb_params)
@@ -206,14 +280,26 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
     """
     logger.info("Switching state strategy from OPT back to MD for path-sampling")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("neb__mlip_gen", {})
     sampling_kwargs = calc_kwargs.get("initial_sampling", {})
+    sel_kwargs = calc_kwargs.get("uncertainty_selection", {})
     neb_md_params = sampling_kwargs.get("neb__structure_gen_params", {})
     uncertainty_thrs = calc_kwargs.get("fps_selection", {}).get("uncertainty_thrs", 12)
 
+    uq_threshold = sampling_kwargs.get(
+        "uq_threshold", sel_kwargs.get("uq_threshold", calc_kwargs.get("uq_threshold"))
+    )
+    uq_key = sampling_kwargs.get(
+        "uq_key", sel_kwargs.get("uq_key", calc_kwargs.get("uq_key", "MACE_max_uq_p90"))
+    )
+
     new_strategy = MDGen(
-        uncertainty_thrs=uncertainty_thrs, n_failed_steps=10, params=neb_md_params
+        uncertainty_thrs=uncertainty_thrs,
+        n_failed_steps=10,
+        params=neb_md_params,
+        uq_threshold=uq_threshold,
+        uq_key=uq_key,
     )
 
     return {
@@ -229,7 +315,7 @@ def switch_to_opt_generation(state: EnsembleState) -> EnsembleState:
     """
     logger.info("Switching state strategy from MD to OPT geometry optimization")
 
-    calc_kwargs = state.get("calculation_kwargs", {})
+    calc_kwargs = dict(state.get("calculation_kwargs", {}))
     calc_kwargs["mlip_gen"] = calc_kwargs.get("opt__mlip_gen", {})
     opt_params = calc_kwargs.get(
         "opt__structure_gen_params", {"fmax": 0.005, "steps": 250}
@@ -319,7 +405,9 @@ def run_dft_sp(state: EnsembleState) -> EnsembleState:
     finally:
         logger.debug("Cleaning up DFT calculation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after DFT-SP")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(ConfigSet(existing_outfiles), msg="after DFT-SP")
 
     return {
         **state,
@@ -400,8 +488,6 @@ def run_dft_sp_chunked(state: EnsembleState) -> EnsembleState:
             dftd3=dft_kwargs.get("dftd3", False),
             ecut_eV=dft_kwargs.get("ecut_eV", 450),
             chunk_size=dft_kwargs.get("chunk_size", 50),
-            #    max_time=dft_kwargs.get("max_time", "01:30:00"),
-            #    job_name=dft_kwargs.get("job_name", "QE_"),
             keep_info_keys=dft_kwargs.get(
                 "keep_info_keys", ["DFT_energy", "slab", "species"]
             ),
@@ -412,7 +498,9 @@ def run_dft_sp_chunked(state: EnsembleState) -> EnsembleState:
         logger.error(f"DFT calculation failed: {e!s}")
         raise RuntimeError(f"DFT calculation failed: {e!s}") from e
     finally:
-        _log_config_counts(ConfigSet(outfile), msg="after chunked DFT-SP")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(ConfigSet(existing_outfiles), msg="after chunked DFT-SP")
 
     return {
         **state,
@@ -491,28 +579,99 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
     num_inputs = mlip_kwargs.pop("num_inputs_per_queued_job", 300)
     max_time = mlip_kwargs.pop("max_time", "01:30:00")
 
+    if hasattr(mlip, "uq_file"):
+        sel_kwargs = state.get("calculation_kwargs", {}).get(
+            "uncertainty_selection", {}
+        )
+        for key in ("atom_indices", "exclude_fixed"):
+            if key not in mlip_kwargs and key in sel_kwargs:
+                mlip_kwargs[key] = sel_kwargs[key]
+        if (
+            "device" not in mlip_kwargs
+            and "device" in sel_kwargs
+            and getattr(mlip, "run_mode", "remote") == "local"
+        ):
+            mlip_kwargs["device"] = sel_kwargs["device"]
+        if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
+            mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
+        if "uq_file" not in mlip_kwargs:
+            resolved_uq = _resolve_uq_file(state)
+            if resolved_uq:
+                mlip_kwargs["uq_file"] = resolved_uq
+
+    n_in = count_configs(configs)
+    n_out: int | None = None
     try:
+        calc_recipe = mlip.get_calculator(
+            job_name="mSP_",
+            dispersion=dispersion,
+            num_inputs_per_queued_job=num_inputs,
+            max_time=max_time,
+            **mlip_kwargs,
+        )
         run_single_point(
             in_file=configs,
             out_file=outfile,
             output_prefix=mlip.mlip_prefix,
-            calculator=mlip.get_calculator(
-                job_name="mSP_",
-                dispersion=dispersion,
-                num_inputs_per_queued_job=num_inputs,
-                max_time=max_time,
-                **mlip_kwargs,
-            ),
+            calculator=calc_recipe,
             remote_info=mlip.remote_info,
         )
+        # If dispersion=False ran via raw MACECalculator (not MACELLPRCalculator),
+        # strip any stale MACED3_* keys so downstream ranking never reads old D3 values.
+        d3_prefix = getattr(mlip, "d3_prefix", None)
+        is_llpr_calc = (
+            isinstance(calc_recipe, tuple)
+            and len(calc_recipe) >= 1
+            and calc_recipe[0] is MACELLPRCalculator
+        )
+        if not dispersion and d3_prefix and not is_llpr_calc:
+            for xyz in outfile:
+                if Path(xyz).exists() and Path(xyz).stat().st_size > 0:
+                    update_configset_tag(
+                        in_config=xyz,
+                        out_file=xyz,
+                        tag_dict={},
+                        tag_type="info",
+                        drop_keys=[f"{d3_prefix}energy", f"{d3_prefix}stress"],
+                    )
+                    update_configset_tag(
+                        in_config=xyz,
+                        out_file=xyz,
+                        tag_dict={},
+                        tag_type="array",
+                        drop_keys=[f"{d3_prefix}forces"],
+                    )
+        n_out = sum(
+            count_configs(xyz)
+            for xyz in outfile
+            if Path(xyz).exists() and Path(xyz).stat().st_size > 0
+        )
+        if n_in > 0 and n_out == 0:
+            raise RuntimeError(
+                f"MLIP single-point produced 0 of {n_in} configurations; "
+                "all remote/local jobs failed."
+            )
+        if n_out < n_in:
+            logger.warning(
+                "MLIP single-point returned %d of %d configurations "
+                "(%d dropped by failed jobs).",
+                n_out,
+                n_in,
+                n_in - n_out,
+            )
         logger.debug("MLIP calculations completed successfully")
     except Exception as e:
-        logger.error(f"MLIP calculation failed: {e!s}")
+        logger.exception("MLIP calculation failed: %s", e)
         raise RuntimeError(f"MLIP calculation failed: {e!s}") from e
     finally:
         logger.debug("Cleaning up MLIP calculation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after MLIP-SP")
+        if n_out is not None:
+            logger.debug("...%d configurations after MLIP-SP", n_out)
+        else:
+            existing_outfiles = [f for f in outfile if Path(f).exists()]
+            if existing_outfiles:
+                _log_config_counts(existing_outfiles, msg="after MLIP-SP")
 
     return {
         **state,
@@ -578,15 +737,54 @@ def assess_n_select(state: EnsembleState) -> EnsembleState:
     }
 
 
+def _resolve_uq_file(state: EnsembleState) -> str | None:
+    """Resolve the LLPR UQ artefact path from calculation_kwargs, state, or mlip_strategy."""
+    sel_kwargs = state.get("calculation_kwargs", {}).get("uncertainty_selection", {})
+    mlip_strategy = state.get("mlip_strategy")
+    return (
+        sel_kwargs.get("uq_file")
+        or state.get("uq_file")
+        or getattr(mlip_strategy, "uq_file", None)
+    )
+
+
+def validate_llpr_artefact(state: EnsembleState) -> EnsembleState:
+    """Validate that a non-empty calibrated LLPR ``.pt`` artefact exists before sampling."""
+    uq_file = _resolve_uq_file(state)
+    uq_path = Path(uq_file) if uq_file is not None else None
+    if uq_path is None or not uq_path.exists() or uq_path.stat().st_size == 0:
+        resolved_abs = str(uq_path.resolve()) if uq_path is not None else None
+        raise FileNotFoundError(
+            f"Calibrated LLPR artefact not found or empty: {uq_file!r} "
+            f"(resolved: {resolved_abs!r}, cwd: {str(Path.cwd())!r}). "
+            "Run post-fit LLPR calibration first, or pass 'uq_file' via "
+            "MACEModel(..., uq_file=...), state['uq_file'], or "
+            "calculation_kwargs['uncertainty_selection']['uq_file']."
+        )
+    return {**state, "uq_file": str(uq_file)}
+
+
 def run_mace_fit(state: EnsembleState) -> EnsembleState:
     configs = state["configs"]
-    test_configs = state["outfile"]
+    test_configs = state.get("outfile") or state.get("last_test_configs")
 
     state["mlip_strategy"].fit_new_model(
         in_file=configs, test_configs=test_configs, seed=123, restart=False
     )
     step_counter = state.get("step_counter", 1)
-    result = {**state, "outfile": None, "step_counter": step_counter + 1}
+    train_paths = _as_path_list(configs) or _as_path_list(
+        state.get("last_training_configs")
+    )
+    test_paths = _as_path_list(test_configs) or _as_path_list(
+        state.get("last_test_configs")
+    )
+    result = {
+        **state,
+        "outfile": None,
+        "last_training_configs": train_paths,
+        "last_test_configs": test_paths,
+        "step_counter": step_counter + 1,
+    }
     model_file = getattr(state["mlip_strategy"], "model_file", None)
     if (
         model_file is not None
@@ -596,6 +794,265 @@ def run_mace_fit(state: EnsembleState) -> EnsembleState:
         result["model_file"] = model_file
     else:
         result.pop("model_file", None)
+    return result
+
+
+def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
+    """Fit and calibrate PerElementLLPR on the newly trained MACE model.
+
+    Evaluates fresh forces of the newly fitted model ``v_k`` (optionally wrapped
+    with ``TorchDFTD3Calculator`` via ``SumCalculator`` when ``dispersion=True``)
+    on accumulated ``test_configs`` (ignoring any stale ``MACE_forces`` arrays),
+    persists ``{model_name}_v{iter}_llpr.pt``, logs per-element ``MAE`` / ``p90`` /
+    ``MaxErr`` / ``Spearman``, and populates ``uq_file`` and ``element_metrics``
+    in ``EnsembleState``.
+
+    Skips gracefully without raising if ``run_mace_fit`` did not produce a valid
+    ``model_file`` (preserving ``route_mlip_training`` retry behavior), and fails
+    fast with ``ValueError`` if ``model_file`` exists but training or held-out
+    test paths are missing.
+    """
+    model_file = state.get("model_file") or getattr(
+        state.get("mlip_strategy"), "model_file", None
+    )
+    if (
+        not model_file
+        or not Path(model_file).exists()
+        or Path(model_file).stat().st_size == 0
+    ):
+        logger.warning(
+            "Valid model_file not found after training (%r); skipping post-fit LLPR calibration.",
+            model_file,
+        )
+        return {**state}
+
+    train_configs = _as_path_list(
+        state.get("last_training_configs") or state.get("configs")
+    )
+    test_configs = _as_path_list(state.get("last_test_configs") or state.get("outfile"))
+    if not train_configs:
+        raise ValueError(
+            "No training configurations available for post-fit LLPR calibration."
+        )
+    if not test_configs:
+        raise ValueError(
+            "No held-out test configurations available for post-fit LLPR calibration."
+        )
+
+    calc_kwargs = state.get("calculation_kwargs", {})
+    cal_kwargs = calc_kwargs.get("llpr_calibration", {})
+    sel_kwargs = calc_kwargs.get("uncertainty_selection", {})
+    mlip_sp_kwargs = calc_kwargs.get("mlip_sp", {})
+    dft_kwargs = calc_kwargs.get("dft_scf", {})
+
+    dispersion = cal_kwargs.get("dispersion", dft_kwargs.get("dftd3", False))
+    dtype = cal_kwargs.get("dtype", mlip_sp_kwargs.get("dtype", "float32"))
+    device = (
+        cal_kwargs.get("device")
+        or sel_kwargs.get("device")
+        or ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    atom_indices = cal_kwargs.get("atom_indices", sel_kwargs.get("atom_indices", None))
+    exclude_fixed = cal_kwargs.get(
+        "exclude_fixed", sel_kwargs.get("exclude_fixed", True)
+    )
+    invariants_only = cal_kwargs.get("invariants_only", True)
+    lambda_reg = cal_kwargs.get("lambda_reg", 1e-4)
+    deltas = cal_kwargs.get("deltas", DEFAULT_CALIBRATION_DELTAS)
+    default_delta = cal_kwargs.get("default_delta", 0.20)
+    tune_lambdas = cal_kwargs.get("tune_lambdas", DEFAULT_LAMBDA_GRID)
+
+    qchem = state.get("qchem_strategy")
+    qchem_prefix = getattr(qchem, "qe_prefix", "DFT_")
+    if not isinstance(qchem_prefix, str):
+        qchem_prefix = "DFT_"
+    ref_forces_key = cal_kwargs.get("ref_forces_key", f"{qchem_prefix}forces")
+
+    resolved_model = str(Path(model_file).resolve())
+    mace_calc: Any
+    force_calc: Any
+    if dispersion:
+        # Load the MACE model once via MACELLPRCalculator (exposes get_descriptors + MACE+D3 forces)
+        mace_calc = MACELLPRCalculator(
+            model_paths=resolved_model,
+            uq_file=None,
+            dispersion=True,
+            dtype=dtype,
+            device=device,
+            compute_uq=False,
+            record_raw_mace=False,
+        )
+        force_calc = mace_calc
+    else:
+        mace_calc = MACECalculator(
+            model_paths=resolved_model, device=device, default_dtype=dtype
+        )
+        force_calc = mace_calc
+
+    llpr = PerElementLLPR(
+        lambda_reg=lambda_reg,
+        invariants_only=invariants_only,
+        device=device,
+        default_delta=default_delta,
+    )
+    llpr.fit(
+        train_configs=ConfigSet(train_configs),
+        mace_calc=mace_calc,
+        atom_indices=atom_indices,
+        exclude_fixed=exclude_fixed,
+    )
+    cal_diag = llpr.calibrate(
+        val_configs=ConfigSet(test_configs),
+        mace_calc=mace_calc,
+        force_calc=force_calc,
+        ref_forces_key=ref_forces_key,
+        pred_forces_key=None,
+        atom_indices=atom_indices,
+        exclude_fixed=exclude_fixed,
+        deltas=deltas,
+        tune_lambdas=tune_lambdas,
+    )
+
+    mlip_strategy = state.get("mlip_strategy")
+    strategy_uq = getattr(mlip_strategy, "uq_file", None)
+    # Save to the same destination that downstream nodes resolve, so an explicit
+    # override is refreshed after every fit instead of serving a stale calibration.
+    # (the previous iteration's state['uq_file'] is deliberately ignored: it would
+    # point at the older model version).
+    uq_file = (
+        sel_kwargs.get("uq_file")
+        or strategy_uq
+        or str(Path(model_file).with_name(f"{Path(model_file).stem}_llpr.pt"))
+    )
+    if strategy_uq is not None and str(strategy_uq) != str(uq_file):
+        logger.warning(
+            "LLPR calibration override %s differs from mlip_strategy.uq_file %s; "
+            "saving the new calibration to the override and keeping the strategy "
+            "path in sync.",
+            uq_file,
+            strategy_uq,
+        )
+    Path(uq_file).parent.mkdir(parents=True, exist_ok=True)
+    llpr.save(uq_file)
+    if mlip_strategy is not None and hasattr(mlip_strategy, "uq_file"):
+        mlip_strategy.uq_file = str(uq_file)
+
+    element_metrics = cal_diag["per_element"]
+    logger.info("Post-fit LLPR calibration saved to %s", uq_file)
+    for z, stats in sorted(element_metrics.items()):
+        spearman_val = stats.get("spearman")
+        spearman_str = (
+            "n/a"
+            if spearman_val is None or not np.isfinite(spearman_val)
+            else f"{spearman_val:.3f}"
+        )
+        logger.info(
+            "  Z=%3d | N=%6d | MAE=%.4f eV/A | p90=%.4f eV/A | MaxErr=%.4f eV/A | Spearman=%s",
+            z,
+            stats["n_atoms"],
+            stats["mae"],
+            stats["p90"],
+            stats["max_err"],
+            spearman_str,
+        )
+
+    step_counter = state.get("step_counter", 1)
+    return {
+        **state,
+        "uq_file": str(uq_file),
+        "element_metrics": element_metrics,
+        "step_counter": step_counter + 1,
+    }
+
+
+def _hydrate_element_metrics(state: EnsembleState) -> dict | None:
+    """Return per-element metrics from state, else from the saved LLPR artefact.
+
+    Zero-selection iterations (and resumed runs that skip selection through its
+    on-disk idempotency guard) reach convergence checking without
+    ``state["element_metrics"]``; the calibrated artefact still carries them.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    dict or None
+        Element metrics keyed by atomic number, or ``None`` if unavailable.
+    """
+    metrics = state.get("element_metrics")
+    if metrics:
+        return metrics
+    uq_file = _resolve_uq_file(state)
+    if uq_file is None:
+        return None
+    uq_path = Path(uq_file)
+    if not uq_path.exists() or uq_path.stat().st_size == 0:
+        return None
+    loaded = PerElementLLPR.load(str(uq_path), device="cpu").element_metrics
+    if loaded:
+        logger.info("Hydrated element_metrics from LLPR artefact %s.", uq_path)
+        return loaded
+    return None
+
+
+def run_convergence_check(
+    state: EnsembleState, *, require_model_file: bool = True
+) -> EnsembleState:
+    """Evaluate per-element test force accuracy against convergence stopping criteria.
+
+    Reads ``state["element_metrics"]``, ``state["selected_count"]``, and
+    ``calculation_kwargs["convergence"]``, logs a formatted per-element
+    convergence table, and writes ``converged`` and ``convergence_report`` into
+    ``EnsembleState``.
+
+    When ``require_model_file=True`` (default inside ``execute_mlip_training_block``),
+    skips gracefully without raising if ``model_file`` was not produced on disk,
+    preserving ``route_mlip_training`` retry behavior.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+    require_model_file : bool, default=True
+        If True, skip evaluation when ``state["model_file"]`` is missing or empty.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state containing ``converged`` and ``convergence_report``
+        (or unchanged state if skipped due to missing ``model_file``).
+    """
+    if require_model_file:
+        model_file = state.get("model_file")
+        if (
+            not model_file
+            or not Path(model_file).exists()
+            or Path(model_file).stat().st_size == 0
+        ):
+            logger.warning(
+                "Valid model_file not found (%r); skipping convergence check.",
+                model_file,
+            )
+            return {**state}
+
+    conv_kwargs = state.get("calculation_kwargs", {}).get("convergence", {})
+    element_metrics = _hydrate_element_metrics(state)
+    converged, report = evaluate_element_convergence(
+        element_metrics=element_metrics,
+        max_element_mae=conv_kwargs.get("max_element_mae"),
+        max_element_p90=conv_kwargs.get("max_element_p90"),
+        max_element_max_err=conv_kwargs.get("max_element_max_err"),
+        require_zero_candidates=conv_kwargs.get("require_zero_candidates", False),
+        selected_count=state.get("selected_count"),
+    )
+    log_convergence_table(report, iteration=state.get("iteration"))
+
+    result = {**state, "converged": converged, "convergence_report": report}
+    if element_metrics and not state.get("element_metrics"):
+        result["element_metrics"] = element_metrics
     return result
 
 
@@ -622,7 +1079,7 @@ def _run_structure_generation_logic(
 
     # Get MLIP kwargs for structure generation
     # Allow override for specific steps (e.g. basin vs neb)
-    mlip_kwargs = state.get("calculation_kwargs", {}).get("mlip_gen", {})
+    mlip_kwargs = dict(state.get("calculation_kwargs", {}).get("mlip_gen", {}))
     if mlip_gen_kwargs_override:
         mlip_kwargs = {**mlip_kwargs, **mlip_gen_kwargs_override}
 
@@ -631,6 +1088,31 @@ def _run_structure_generation_logic(
 
     mlip = state["mlip_strategy"]
     structure_generator = state["structure_gen_strategy"]
+
+    if hasattr(mlip, "uq_file"):
+        if "compute_uq" not in mlip_kwargs:
+            mlip_kwargs["compute_uq"] = not isinstance(
+                structure_generator, OPTGen | NEBGen
+            )
+        if mlip_kwargs.get("compute_uq", False):
+            sel_kwargs = state.get("calculation_kwargs", {}).get(
+                "uncertainty_selection", {}
+            )
+            for key in ("atom_indices", "exclude_fixed"):
+                if key not in mlip_kwargs and key in sel_kwargs:
+                    mlip_kwargs[key] = sel_kwargs[key]
+            if (
+                "device" not in mlip_kwargs
+                and "device" in sel_kwargs
+                and getattr(mlip, "run_mode", "remote") == "local"
+            ):
+                mlip_kwargs["device"] = sel_kwargs["device"]
+            if "primary_delta" not in mlip_kwargs and "delta" in sel_kwargs:
+                mlip_kwargs["primary_delta"] = sel_kwargs["delta"]
+            if "uq_file" not in mlip_kwargs:
+                resolved_uq = _resolve_uq_file(state)
+                if resolved_uq:
+                    mlip_kwargs["uq_file"] = resolved_uq
 
     # Set default structure generation parameters
     sg_params = structure_generator.params.copy()
@@ -644,7 +1126,6 @@ def _run_structure_generation_logic(
     energy_key = f"last_op__{op_name}_energy"
     force_key = f"last_op__{op_name}_forces"
 
-    # current_files = state["configs"]
     current_iter = state.get("iteration", 0)
     step_counter = state.get("step_counter", 1)
 
@@ -693,20 +1174,36 @@ def _run_structure_generation_logic(
         logger.debug(f"MLIP run settings: {mlip_kwargs}")
         logger.debug(f"StructureGen parameters: {sg_params}")
 
+        calc_recipe = mlip.get_calculator(job_name="mSG_", **mlip_kwargs)
         structure_generator.generate_new_structures(
             in_file=configs,
             out_file=output_arg,
-            calculator=mlip.get_calculator(job_name="mSG_", **mlip_kwargs),
+            calculator=calc_recipe,
             remote_info=mlip.remote_info,
         )
+        target_prefix = resolve_calculator_output_prefix(calc_recipe, mlip.mlip_prefix)
+        d3_prefix = getattr(mlip, "d3_prefix", None)
+        drop_stale_d3 = bool(d3_prefix and target_prefix == mlip.mlip_prefix)
         tag_dict = {
-            "info": {energy_key: f"{mlip.mlip_prefix}energy"},
-            "array": {force_key: f"{mlip.mlip_prefix}forces"},
+            "info": {energy_key: f"{target_prefix}energy"},
+            "array": {force_key: f"{target_prefix}forces"},
         }
+        drop_dict = (
+            {
+                "info": [f"{d3_prefix}energy", f"{d3_prefix}stress"],
+                "array": [f"{d3_prefix}forces"],
+            }
+            if drop_stale_d3
+            else {"info": None, "array": None}
+        )
         for tag_type, tags in tag_dict.items():
             for xyz in outfile:
                 update_configset_tag(
-                    in_config=xyz, out_file=xyz, tag_dict=tags, tag_type=tag_type
+                    in_config=xyz,
+                    out_file=xyz,
+                    tag_dict=tags,
+                    tag_type=tag_type,
+                    drop_keys=drop_dict[tag_type],
                 )
     except Exception as e:
         logger.error(f"Structure generation failed: {e!s}")
@@ -714,7 +1211,11 @@ def _run_structure_generation_logic(
     finally:
         logger.debug("Cleaning up structure generation files")
         clean_up()
-        _log_config_counts(ConfigSet(outfile), msg="after structure generation")
+        existing_outfiles = [f for f in outfile if Path(f).exists()]
+        if existing_outfiles:
+            _log_config_counts(
+                ConfigSet(existing_outfiles), msg="after structure generation"
+            )
 
     return {
         **state,
@@ -738,12 +1239,7 @@ def _resolve_active_rattle_indices(
         idx = np.arange(n_atoms, dtype=int)
 
     if atoms.constraints:
-        fixed_mask = np.zeros(n_atoms, dtype=bool)
-        for constraint in atoms.constraints:
-            if hasattr(constraint, "index"):
-                fixed_mask[constraint.index] = True
-            elif hasattr(constraint, "get_indices"):
-                fixed_mask[constraint.get_indices()] = True
+        fixed_mask = get_fixed_atom_mask(atoms)
         return idx[~fixed_mask[idx]]
 
     return idx
@@ -1028,8 +1524,12 @@ def run_config_fps_selection(state: EnsembleState) -> EnsembleState:
 
 
 def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
-    """ """
+    """Select non-redundant uncertain configurations via Sequential Batch LLPR."""
     logger.info("Running uncertainty-based configuration selection...")
+
+    if not state.get("configs"):
+        logger.error("No configurations provided in state")
+        raise ValueError("No configurations provided in state")
 
     step_counter = state.get("step_counter", 1)
     current_iter = state.get("iteration", 0)
@@ -1040,20 +1540,54 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
         step_counter=step_counter,
     )
 
-    select_by_uncertainty(
-        train_file=state["last_training_configs"],
-        pool_file=state["configs"],
-        out_file=selected_configs,
-        mlip_strategy=state["mlip_strategy"],
-        # certainty_threshold=state['calculation_kwargs']['selection']['certainty_threshold'],
-        # pca_variance_threshold: float = 0.95,
-        # max_gmm_components: int = 30,
-        # gmm_n_init: int = 5,
-        # device: str = 'cpu',
-        # dtype: "torch.dtype" = None,
+    selected_path = Path(selected_configs)
+    if selected_path.exists():
+        selected_count = (
+            0 if selected_path.stat().st_size == 0 else count_configs(selected_configs)
+        )
+        logger.info(
+            "Valid uncertainty selection output detected on disk (%d structures). Skipping execution.",
+            selected_count,
+        )
+        return {
+            **state,
+            "configs": [selected_configs],
+            "selected_count": selected_count,
+            "step_counter": step_counter + 1,
+        }
+
+    sel_kwargs = state.get("calculation_kwargs", {}).get("uncertainty_selection", {})
+    mlip_strategy = state["mlip_strategy"]
+    uq_file = _resolve_uq_file(state)
+    device = sel_kwargs.get("device") or (
+        "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    return {**state, "configs": [selected_configs], "step_counter": step_counter + 1}
+    selected = select_by_uncertainty(
+        pool_file=state["configs"],
+        out_file=selected_configs,
+        mlip_strategy=mlip_strategy,
+        uq_file=uq_file,
+        force_tol_eVA=sel_kwargs.get("force_tol_eVA", 0.10),
+        min_select_count=sel_kwargs.get("min_select_count", 0),
+        max_select_count=sel_kwargs.get("max_select_count", None),
+        atom_indices=sel_kwargs.get("atom_indices", None),
+        exclude_fixed=sel_kwargs.get("exclude_fixed", True),
+        delta=sel_kwargs.get("delta", 0.50),
+        device=device,
+        dtype=sel_kwargs.get("dtype", "float32"),
+        element_metrics=state.get("element_metrics"),
+        element_error_target=sel_kwargs.get("element_error_target", None),
+        element_error_metric=sel_kwargs.get("element_error_metric", "p90"),
+        use_inline_uq=sel_kwargs.get("use_inline_uq", True),
+    )
+
+    return {
+        **state,
+        "configs": [selected_configs],
+        "selected_count": len(selected),
+        "step_counter": step_counter + 1,
+    }
 
 
 def run_topology_relabel(state: EnsembleState) -> EnsembleState:
@@ -1138,9 +1672,6 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
     KeyError
         If ``state["mlip_strategy"]`` is missing.
     """
-    import torch
-    from mace.calculators import MACECalculator
-
     from mlipflow.data.rematch import species_chunked_louvain_clustering
 
     logger.info("Executing ReMATCH structural basin collapse.")
@@ -1168,6 +1699,13 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
     # Clean and standardise configurations
     mlip = state["mlip_strategy"]
     calc_type = getattr(state.get("structure_gen_strategy"), "calc_prefix", "opt")
+    gen_kwargs = state.get("calculation_kwargs", {}).get("mlip_gen", {})
+    active_prefix = mlip.active_prefix(
+        dispersion=gen_kwargs.get("dispersion", True),
+        record_raw_mace=gen_kwargs.get("record_raw_mace", True),
+    )
+    if not isinstance(active_prefix, str):
+        active_prefix = None
     atoms_list = list(ConfigSet(current_files))
     atoms_list = check_maxforce_and_cleanarrays(
         in_file=atoms_list,
@@ -1175,6 +1713,7 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
         mlip_prefix=mlip.mlip_prefix,
         calc=calc_type,
         max_force=max_force,
+        target_prefix=active_prefix,
     )
 
     num_structures = len(atoms_list)
@@ -1263,11 +1802,17 @@ def analyse_neb_pathways(state: EnsembleState) -> EnsembleState:
         raise ValueError("No configurations provided in state.")
 
     # Read kwargs and state parameters
-    analysis_kwargs = state.get("calculation_kwargs", {}).get("neb_analysis", {})
+    calc_kwargs = state.get("calculation_kwargs", {})
+    analysis_kwargs = calc_kwargs.get("neb_analysis", {})
     prefixes = analysis_kwargs.get("prefixes", ("MACE", "DFT"))
     n_frames = analysis_kwargs.get("n_frames", None)
     dpi = analysis_kwargs.get("dpi", 150)
     fmt = analysis_kwargs.get("fmt", "png")
+    show_uq = analysis_kwargs.get("show_uq", True)
+    force_tol_eVA = analysis_kwargs.get(
+        "force_tol_eVA",
+        calc_kwargs.get("uncertainty_selection", {}).get("force_tol_eVA"),
+    )
 
     current_iter = state.get("iteration", 0)
     step_counter = state.get("step_counter", 1)
@@ -1285,7 +1830,12 @@ def analyse_neb_pathways(state: EnsembleState) -> EnsembleState:
 
             analyzer = NEBAnalysis.from_file(config_file, n_frames=n_frames)
             saved_dict = analyzer.save_plots(
-                output_dir=file_out_dir, prefixes=prefixes, dpi=dpi, fmt=fmt
+                output_dir=file_out_dir,
+                prefixes=prefixes,
+                dpi=dpi,
+                fmt=fmt,
+                show_uq=show_uq,
+                force_tol_eVA=force_tol_eVA,
             )
             fig_count += sum(len(lst) for lst in saved_dict.values())
         except Exception as exc:

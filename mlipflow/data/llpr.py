@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import heapq
 import logging
 import math
+import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -10,7 +14,7 @@ import torch
 from scipy.stats import spearmanr
 from wfl.configset import ConfigSet
 
-from mlipflow.data.io import setup_logging
+from mlipflow.utils._helpers import get_fixed_atom_mask
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -19,18 +23,60 @@ if TYPE_CHECKING:
     from ase.calculators.calculator import Calculator
     from mace.calculators import MACECalculator
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 DEFAULT_LAMBDA_GRID: tuple[float, ...] = (1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)
 DEFAULT_CALIBRATION_DELTAS: tuple[float, ...] = (0.50, 0.20, 0.10)
 
 
+@contextmanager
+def _cap_torch_threads(max_threads: int = 4):
+    """Temporarily cap PyTorch intra-op CPU threads to avoid OpenMP thrashing."""
+    orig_threads = torch.get_num_threads()
+    capped = orig_threads > max_threads
+    if capped:
+        torch.set_num_threads(max_threads)
+    try:
+        yield
+    finally:
+        if capped:
+            torch.set_num_threads(orig_threads)
+
+
 def _iter_configs(configs: str | Path | ConfigSet | Iterable[Atoms]) -> Iterable[Atoms]:
     """Yield ``Atoms`` from a file path, ``ConfigSet``, or iterable of ``Atoms``."""
-    if isinstance(configs, (str, Path)):
+    if isinstance(configs, str | Path):
         return ConfigSet(str(configs))
     return configs
+
+
+def uq_scope_signature(
+    atoms: Atoms,
+    atom_indices: slice | Sequence[int] | np.ndarray | None = None,
+    exclude_fixed: bool = True,
+) -> str:
+    """Return a compact signature of the atoms covered by an uncertainty bound.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms
+        Structure the bound refers to.
+    atom_indices : slice or Sequence of int or np.ndarray, optional
+        Requested atom subset; ``None`` means all atoms.
+    exclude_fixed : bool, default=True
+        Whether ``FixAtoms``-constrained atoms are excluded.
+
+    Returns
+    -------
+    str
+        ``"<n_active>:<sha1>"`` over the resolved, sorted active indices, so
+        equivalent requests (e.g. ``None`` and ``slice(None)``) compare equal.
+    """
+    idx = np.sort(
+        PerElementLLPR._get_active_indices(atoms, atom_indices, exclude_fixed)
+    ).astype(np.int64)
+    digest = hashlib.sha1(idx.tobytes()).hexdigest()[:16]
+    return f"{len(idx)}:{digest}"
 
 
 class PerElementLLPR:
@@ -86,6 +132,7 @@ class PerElementLLPR:
 
         # Multi-level split-conformal calibration keyed by miscoverage delta
         self.calibrations: dict[float, dict[str, Any]] = {}
+        self.element_metrics: dict[int, dict[str, Any]] = {}
 
     @property
     def q_atom(self) -> float:
@@ -163,12 +210,7 @@ class PerElementLLPR:
             idx = np.arange(n_atoms, dtype=int)
 
         if exclude_fixed and atoms.constraints:
-            fixed_mask = np.zeros(n_atoms, dtype=bool)
-            for constraint in atoms.constraints:
-                if hasattr(constraint, "index"):
-                    fixed_mask[constraint.index] = True
-                elif hasattr(constraint, "get_indices"):
-                    fixed_mask[constraint.get_indices()] = True
+            fixed_mask = get_fixed_atom_mask(atoms)
             active_idx = idx[~fixed_mask[idx]]
             if len(active_idx) > 0:
                 return active_idx
@@ -181,6 +223,26 @@ class PerElementLLPR:
         desc = mace_calc.get_descriptors(atoms, invariants_only=self.invariants_only)
         return np.asarray(desc, dtype=np.float64)
 
+    @staticmethod
+    def _compute_sigma2(gram: torch.Tensor, lambda_reg: float) -> float:
+        """Compute trace-scaled prior variance ``sigma_Z^2`` for a Gram matrix."""
+        dim = gram.shape[0]
+        trace_scale = torch.trace(gram).item() / dim
+        return max(float(lambda_reg) * trace_scale, 1e-12)
+
+    @staticmethod
+    def _factorize_gram(gram: torch.Tensor, sigma2: float) -> torch.Tensor:
+        """Compute ``float64`` Cholesky factor ``L`` of ``gram + sigma2 * I``."""
+        dim = gram.shape[0]
+        eye = torch.eye(dim, dtype=torch.float64, device=gram.device)
+        reg_mat = gram + float(sigma2) * eye
+        for attempt in range(5):
+            try:
+                return torch.linalg.cholesky(reg_mat)
+            except torch.linalg.LinAlgError:
+                reg_mat = reg_mat + (10.0**attempt) * float(sigma2) * eye
+        raise RuntimeError("Cholesky factorization failed for regularized Gram matrix.")
+
     def _factorize(self, lambda_reg: float | None = None) -> None:
         """Compute ``float64`` Cholesky factors ``L_Z`` of ``G_Z + sigma_Z^2 I``."""
         if lambda_reg is not None:
@@ -188,19 +250,13 @@ class PerElementLLPR:
 
         self.cholesky_factors = {}
         for z, gram in self.gram_matrices.items():
-            dim = gram.shape[0]
-            trace_scale = torch.trace(gram).item() / dim
-            sigma2 = max(self.lambda_reg * trace_scale, 1e-12)
-            eye = torch.eye(dim, dtype=torch.float64, device=self.device)
-            reg_mat = gram + sigma2 * eye
-            for attempt in range(5):
-                try:
-                    self.cholesky_factors[z] = torch.linalg.cholesky(reg_mat)
-                    break
-                except torch.linalg.LinAlgError:
-                    reg_mat = reg_mat + (10.0**attempt) * sigma2 * eye
-            else:
-                raise RuntimeError(f"Cholesky factorization failed for element Z={z}.")
+            sigma2 = self._compute_sigma2(gram, self.lambda_reg)
+            try:
+                self.cholesky_factors[z] = self._factorize_gram(gram, sigma2)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"Cholesky factorization failed for element Z={z}."
+                ) from exc
 
     def fit(
         self,
@@ -275,6 +331,28 @@ class PerElementLLPR:
         )
         return self
 
+    @staticmethod
+    def _score_feature_tensor(
+        feats: torch.Tensor,
+        numbers: np.ndarray,
+        cholesky_factors: dict[int, torch.Tensor],
+    ) -> np.ndarray:
+        """Compute deterministic raw per-atom LLPR std from a ``float64`` tensor."""
+        scores = np.full(len(numbers), np.inf, dtype=np.float64)
+        with torch.no_grad():
+            for z in np.unique(numbers):
+                z_int = int(z)
+                if z_int not in cholesky_factors:
+                    continue
+                mask_np = numbers == z
+                mask_t = torch.as_tensor(mask_np, dtype=torch.bool, device=feats.device)
+                fz = feats[mask_t]  # (n_z, D)
+                chol = cholesky_factors[z_int]  # (D, D)
+                z_vec = torch.linalg.solve_triangular(chol, fz.T, upper=False)
+                quad = torch.sum(z_vec**2, dim=0)
+                scores[mask_np] = torch.sqrt(torch.clamp(quad, min=0.0)).cpu().numpy()
+        return scores
+
     def _score_feature_array(
         self, feats_np: np.ndarray, numbers: np.ndarray
     ) -> np.ndarray:
@@ -284,22 +362,309 @@ class PerElementLLPR:
                 "PerElementLLPR must be fitted via fit() before scoring."
             )
 
-        scores = np.full(len(numbers), np.inf, dtype=np.float64)
         feats = torch.as_tensor(feats_np, dtype=torch.float64, device=self.device)
+        return self._score_feature_tensor(feats, numbers, self.cholesky_factors)
 
-        with torch.no_grad():
-            for z in np.unique(numbers):
-                z_int = int(z)
-                if z_int not in self.cholesky_factors:
+    def select_sequential_batch(
+        self,
+        candidate_descs: Sequence[np.ndarray],
+        candidate_numbers: Sequence[np.ndarray],
+        force_tol_eVA: float = 0.10,
+        delta: float = 0.50,
+        top_k: int | None = None,
+        max_select_count: int | None = None,
+        initial_scores: Sequence[float] | None = None,
+        log_interval: int = 25,
+    ) -> list[int]:
+        """Select non-redundant structures via Lazy Greedy per-element Gram/Cholesky updates.
+
+        Works strictly on in-memory copies of ``self.gram_matrices`` and
+        ``self.cholesky_factors`` while holding training prior variances
+        :math:`\\sigma_Z^2` and split-conformal multipliers fixed so calibrated
+        scores decrease monotonically as environments are selected. Uses Minoux's
+        Lazy Greedy max-heap and a batched initial scoring pass to preserve
+        exact greedy ordering at a fraction of eager ``solve_triangular`` calls.
+
+        Parameters
+        ----------
+        candidate_descs : Sequence of np.ndarray
+            Active-atom descriptor arrays of shape ``(n_active, D)`` per candidate.
+        candidate_numbers : Sequence of np.ndarray
+            Active-atom atomic numbers of shape ``(n_active,)`` per candidate.
+        force_tol_eVA : float, default=0.10
+            Physical worst-atom force-error tolerance in eV/A. Candidates whose
+            updated score drops to ``<= force_tol_eVA`` are pruned automatically
+            when ``top_k is None``.
+        delta : float, default=0.50
+            Miscoverage level for calibrated bounds (``0.50`` = expected error).
+        top_k : int or None, optional
+            If provided, selects up to ``top_k`` candidates in greedy Gram-update
+            order without applying the ``force_tol_eVA`` pruning gate (used for
+            diversity-preserving fallback selection).
+        max_select_count : int or None, optional
+            Optional maximum number of candidates to select when ``top_k is None``.
+        initial_scores : Sequence of float or None, optional
+            Optional pre-computed initial calibrated candidate scores matching
+            ``candidate_descs`` length, skipping the initial batched pass.
+        log_interval : int, default=25
+            Emit a progress log line every ``log_interval`` selected candidates
+            (set ``<= 0`` to suppress periodic progress logs).
+
+        Returns
+        -------
+        list of int
+            Indices into ``candidate_descs`` in greedy selection order.
+
+        Raises
+        ------
+        RuntimeError
+            If called before ``fit()``.
+        ValueError
+            If ``candidate_descs``, ``candidate_numbers``, or ``initial_scores``
+            lengths differ.
+        """
+        if not self.gram_matrices or not self.cholesky_factors:
+            raise RuntimeError(
+                "PerElementLLPR must be fitted via fit() before batch selection."
+            )
+        if len(candidate_descs) != len(candidate_numbers):
+            raise ValueError(
+                "candidate_descs and candidate_numbers must have identical lengths."
+            )
+        if initial_scores is not None and len(initial_scores) != len(candidate_descs):
+            raise ValueError(
+                "initial_scores and candidate_descs must have identical lengths."
+            )
+        n_candidates = len(candidate_descs)
+        if n_candidates == 0:
+            return []
+        if top_k is not None and top_k <= 0:
+            return []
+        if top_k is None and max_select_count is not None and max_select_count <= 0:
+            return []
+
+        cal = self.get_calibration(delta)
+        q_atom = float(cal["q_atom"])
+        q_atom_by_z: dict[int, float] = dict(cal["q_atom_by_z"])
+        q_struct = float(cal["q_struct"])
+
+        is_cpu = torch.device(self.device).type == "cpu"
+        with _cap_torch_threads(4) if is_cpu else nullcontext():
+            # Clone working Gram/Cholesky state and freeze training prior variances sigma_Z^2
+            work_grams: dict[int, torch.Tensor] = {
+                z: g.detach().clone() for z, g in self.gram_matrices.items()
+            }
+            work_chols: dict[int, torch.Tensor] = {
+                z: chol.detach().clone() for z, chol in self.cholesky_factors.items()
+            }
+            sigma2_by_z: dict[int, float] = {
+                z: self._compute_sigma2(g, self.lambda_reg)
+                for z, g in self.gram_matrices.items()
+            }
+
+            # Pre-group per-element features once per candidate (zero-copy on CPU)
+            cand_feats_by_z: list[dict[int, torch.Tensor]] = []
+            cand_elem_sets: list[tuple[int, ...]] = []
+            for descs, nums in zip(candidate_descs, candidate_numbers, strict=True):
+                nums_arr = np.asarray(nums, dtype=int)
+                if len(nums_arr) == 0:
+                    cand_feats_by_z.append({})
+                    cand_elem_sets.append(())
                     continue
-                mask = numbers == z
-                fz = feats[mask]  # (n_z, D)
-                chol = self.cholesky_factors[z_int]  # (D, D)
-                z_vec = torch.linalg.solve_triangular(chol, fz.T, upper=False)
-                quad = torch.sum(z_vec**2, dim=0)
-                scores[mask] = torch.sqrt(torch.clamp(quad, min=0.0)).cpu().numpy()
+                descs_np = np.ascontiguousarray(descs, dtype=np.float64)
+                feats_t = torch.from_numpy(descs_np)
+                if not is_cpu:
+                    feats_t = feats_t.to(self.device)
+                feats_map: dict[int, torch.Tensor] = {}
+                for z in np.unique(nums_arr):
+                    z_int = int(z)
+                    mask_t = torch.from_numpy(nums_arr == z).to(
+                        dtype=torch.bool, device=feats_t.device
+                    )
+                    feats_map[z_int] = feats_t[mask_t]
+                cand_feats_by_z.append(feats_map)
+                cand_elem_sets.append(tuple(feats_map.keys()))
 
-        return scores
+            def _score_candidate(idx: int) -> float:
+                feats_z = cand_feats_by_z[idx]
+                if not feats_z:
+                    return 0.0
+                max_cal = 0.0
+                has_unseen = False
+                with torch.no_grad():
+                    for z_int, fz in feats_z.items():
+                        if torch.isnan(fz).any():
+                            return float("nan")
+                        if z_int not in work_chols:
+                            has_unseen = True
+                            continue
+                        z_vec = torch.linalg.solve_triangular(
+                            work_chols[z_int], fz.T, upper=False
+                        )
+                        quad = torch.sum(z_vec**2, dim=0)
+                        if torch.isnan(quad).any():
+                            return float("nan")
+                        raw_max = float(
+                            torch.sqrt(torch.clamp(quad, min=0.0)).max().item()
+                        )
+                        cal_max = q_atom_by_z.get(z_int, q_atom) * raw_max
+                        if cal_max > max_cal:
+                            max_cal = cal_max
+                if has_unseen:
+                    return float("inf")
+                return q_struct * max_cal
+
+            if initial_scores is not None:
+                scores = [float(s) for s in initial_scores]
+            else:
+                cands_by_z: dict[int, list[int]] = {}
+                for idx, feats_z in enumerate(cand_feats_by_z):
+                    for z_int in feats_z:
+                        cands_by_z.setdefault(z_int, []).append(idx)
+
+                raw_elem_max = [0.0] * n_candidates
+                has_nan = [False] * n_candidates
+                has_inf = [False] * n_candidates
+                with torch.no_grad():
+                    for z_int, members in cands_by_z.items():
+                        if z_int not in work_chols:
+                            for i in members:
+                                if torch.isnan(cand_feats_by_z[i][z_int]).any():
+                                    has_nan[i] = True
+                                else:
+                                    has_inf[i] = True
+                            continue
+                        chunks = [cand_feats_by_z[i][z_int] for i in members]
+                        all_fz = (
+                            chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+                        )
+                        z_vec = torch.linalg.solve_triangular(
+                            work_chols[z_int], all_fz.T, upper=False
+                        )
+                        quad = torch.sum(z_vec**2, dim=0)
+                        q_z = q_atom_by_z.get(z_int, q_atom)
+                        offset = 0
+                        for i, fz in zip(members, chunks, strict=True):
+                            n_seg = fz.shape[0]
+                            seg = quad[offset : offset + n_seg]
+                            offset += n_seg
+                            if torch.isnan(seg).any():
+                                has_nan[i] = True
+                            else:
+                                val = q_z * float(
+                                    torch.sqrt(torch.clamp(seg, min=0.0)).max().item()
+                                )
+                                if val > raw_elem_max[i]:
+                                    raw_elem_max[i] = val
+
+                scores = [
+                    float("nan")
+                    if has_nan[i]
+                    else (float("inf") if has_inf[i] else q_struct * raw_elem_max[i])
+                    for i in range(n_candidates)
+                ]
+
+            apply_tol = top_k is None
+            max_picks: int | None = (
+                min(int(top_k), n_candidates) if top_k is not None else max_select_count
+            )
+
+            heap: list[tuple[float, int, int]] = []
+            for i, s in enumerate(scores):
+                if math.isnan(s):
+                    logger.warning("Skipping candidate %d with NaN LLPR score.", i)
+                    continue
+                if apply_tol and s <= force_tol_eVA:
+                    continue
+                heap.append((-s, i, 0))
+            heapq.heapify(heap)
+
+            logger.info(
+                "Starting Lazy Greedy LLPR batch selection on %d / %d active candidates "
+                "(mode=%s, max_picks=%s, device=%s).",
+                len(heap),
+                n_candidates,
+                f"top_k={top_k}" if top_k is not None else f"tau_F={force_tol_eVA:.3f}",
+                max_picks,
+                self.device,
+            )
+
+            selected: list[int] = []
+            elem_last_step: dict[int, int] = {}
+            step = 0
+            n_refreshes = 0
+            t0 = time.monotonic()
+
+            while heap:
+                neg_score, idx, scored_at = heapq.heappop(heap)
+                is_stale = any(
+                    elem_last_step.get(z, 0) > scored_at for z in cand_elem_sets[idx]
+                )
+                if is_stale:
+                    new_score = _score_candidate(idx)
+                    n_refreshes += 1
+                    if math.isnan(new_score):
+                        logger.warning(
+                            "Dropping candidate %d after NaN refreshed score.", idx
+                        )
+                        continue
+                    if apply_tol and new_score <= force_tol_eVA:
+                        continue
+                    if heap:
+                        top_neg, top_idx, _ = heap[0]
+                        top_score = -top_neg
+                        if new_score < top_score or (
+                            new_score == top_score and idx > top_idx
+                        ):
+                            heapq.heappush(heap, (-new_score, idx, step))
+                            continue
+                    cur_score = new_score
+                else:
+                    cur_score = -neg_score
+                    if apply_tol and cur_score <= force_tol_eVA:
+                        continue
+
+                selected.append(idx)
+                step += 1
+
+                if log_interval > 0 and len(selected) % log_interval == 0:
+                    logger.info(
+                        "LLPR selection progress: %d picked | top_score=%.4f eV/A | "
+                        "heap=%d | refreshes=%d (%.1fs elapsed).",
+                        len(selected),
+                        cur_score,
+                        len(heap),
+                        n_refreshes,
+                        time.monotonic() - t0,
+                    )
+
+                if not heap or (max_picks is not None and len(selected) >= max_picks):
+                    break
+
+                with torch.no_grad():
+                    for z_int, fz in cand_feats_by_z[idx].items():
+                        gram_update = fz.T @ fz
+                        if z_int not in work_grams:
+                            work_grams[z_int] = gram_update
+                            sigma2_by_z[z_int] = self._compute_sigma2(
+                                work_grams[z_int], self.lambda_reg
+                            )
+                        else:
+                            work_grams[z_int] = work_grams[z_int] + gram_update
+                        work_chols[z_int] = self._factorize_gram(
+                            work_grams[z_int], sigma2_by_z[z_int]
+                        )
+                        elem_last_step[z_int] = step
+
+            logger.info(
+                "Finished Lazy Greedy LLPR selection: picked %d / %d candidates "
+                "(%d lazy refreshes in %.2fs).",
+                len(selected),
+                n_candidates,
+                n_refreshes,
+                time.monotonic() - t0,
+            )
+            return selected
 
     @staticmethod
     def _apply_atom_calibration(
@@ -373,6 +738,85 @@ class PerElementLLPR:
         full_scores[idx] = raw_active
         return full_scores, float(np.max(raw_active))
 
+    def score_atoms_multi_delta(
+        self,
+        atoms: Atoms,
+        mace_calc: MACECalculator | Any,
+        deltas: Sequence[float] = (0.50, 0.10),
+        atom_indices: slice | Sequence[int] | np.ndarray | None = None,
+        exclude_fixed: bool = True,
+    ) -> dict[float, tuple[np.ndarray, float] | None]:
+        """Score a single ``Atoms`` configuration at multiple ``delta`` levels in one descriptor pass.
+
+        Extracts active-atom descriptors and evaluates raw per-atom LLPR leverage
+        once, then applies the split-conformal calibration multipliers for each
+        requested ``delta``. Any ``delta`` not present in ``self.calibrations``
+        yields ``None`` instead of raising ``KeyError``.
+
+        Parameters
+        ----------
+        atoms : Atoms
+            Atomic configuration to score.
+        mace_calc : MACECalculator
+            Frozen MACE calculator exposing ``get_descriptors``.
+        deltas : Sequence of float, default=(0.50, 0.10)
+            Miscoverage levels to evaluate.
+        atom_indices : slice or Sequence of int or np.ndarray, optional
+            Optional subset of active atom indices.
+        exclude_fixed : bool, default=True
+            If True, excludes fixed atoms from scoring (assigned ``0.0``).
+
+        Returns
+        -------
+        dict of float to (tuple of (np.ndarray, float) or None)
+            Mapping ``float(delta) -> (atom_scores, struct_score)`` for every
+            calibrated delta, or ``None`` if that delta was not calibrated.
+
+        Raises
+        ------
+        RuntimeError
+            If called before ``fit()``.
+        """
+        if not self.cholesky_factors:
+            raise RuntimeError(
+                "PerElementLLPR must be fitted via fit() before scoring."
+            )
+
+        idx = self._get_active_indices(atoms, atom_indices, exclude_fixed)
+        n_atoms = len(atoms)
+        if len(idx) > 0:
+            desc = self._extract_descriptors(atoms, mace_calc)[idx]
+            numbers = atoms.get_atomic_numbers()[idx]
+            raw_active = self._score_feature_array(desc, numbers)
+        else:
+            numbers = np.empty(0, dtype=int)
+            raw_active = np.empty(0, dtype=np.float64)
+
+        results: dict[float, tuple[np.ndarray, float] | None] = {}
+        for delta in deltas:
+            delta_f = float(delta)
+            try:
+                cal = self.get_calibration(delta_f)
+            except KeyError:
+                results[delta_f] = None
+                continue
+
+            full_scores = np.zeros(n_atoms, dtype=np.float64)
+            if len(idx) > 0:
+                cal_active = self._apply_atom_calibration(
+                    raw_active,
+                    numbers,
+                    q_atom=float(cal["q_atom"]),
+                    q_atom_by_z=cal["q_atom_by_z"],
+                )
+                full_scores[idx] = cal_active
+                struct_score = float(cal["q_struct"]) * float(np.max(cal_active))
+            else:
+                struct_score = 0.0
+            results[delta_f] = (full_scores, struct_score)
+
+        return results
+
     def score_configs(
         self,
         configs: str | Path | ConfigSet | Iterable[Atoms],
@@ -434,7 +878,7 @@ class PerElementLLPR:
         mace_calc: MACECalculator | Any,
         force_calc: Calculator | None = None,
         ref_forces_key: str = "DFT_forces",
-        pred_forces_key: str = "MACE_forces",
+        pred_forces_key: str | None = "MACE_forces",
         atom_indices: slice | Sequence[int] | np.ndarray | None = None,
         exclude_fixed: bool = True,
         deltas: Sequence[float] = DEFAULT_CALIBRATION_DELTAS,
@@ -448,14 +892,15 @@ class PerElementLLPR:
             Held-out validation configurations (``dft_test``) containing ``ref_forces_key``.
         mace_calc : MACECalculator
             Frozen MACE calculator used for descriptor extraction (and force evaluation
-            if ``pred_forces_key`` is absent and ``force_calc`` is ``None``).
+            if ``pred_forces_key`` is absent/``None`` and ``force_calc`` is ``None``).
         force_calc : Calculator or None, optional
             Optional calculator (e.g., MACE + D3 ``SumCalculator``) used for force
-            prediction when ``pred_forces_key`` is not pre-stored on ``val_configs``.
+            prediction when ``pred_forces_key`` is ``None`` or absent on ``val_configs``.
         ref_forces_key : str, default="DFT_forces"
             ``atoms.arrays`` key for reference DFT forces.
-        pred_forces_key : str, default="MACE_forces"
-            ``atoms.arrays`` key for pre-stored MLIP forces.
+        pred_forces_key : str or None, default="MACE_forces"
+            ``atoms.arrays`` key for pre-stored MLIP forces. Pass ``None`` to ignore
+            any pre-stored forces and force fresh evaluation with ``force_calc`` / ``mace_calc``.
         atom_indices : slice or Sequence of int or np.ndarray, optional
             Optional subset of active atom indices.
         exclude_fixed : bool, default=True
@@ -510,7 +955,7 @@ class PerElementLLPR:
                 continue
 
             f_ref = np.asarray(at.arrays[ref_forces_key][idx], dtype=np.float64)
-            if pred_forces_key in at.arrays:
+            if pred_forces_key is not None and pred_forces_key in at.arrays:
                 f_pred = np.asarray(at.arrays[pred_forces_key][idx], dtype=np.float64)
             else:
                 at_copy = at.copy()
@@ -530,21 +975,25 @@ class PerElementLLPR:
         all_nums = np.concatenate(cached_nums)
         unique_z = np.unique(all_nums)
         struct_max_errs = np.asarray(struct_max_errs_list, dtype=np.float64)
+        all_descs_t = torch.as_tensor(
+            np.concatenate(cached_descs, axis=0),
+            dtype=torch.float64,
+            device=self.device,
+        )
+        config_splits = np.cumsum([len(n) for n in cached_nums[:-1]])
 
         # Tune shared lambda_reg by atom-count-weighted mean per-element Spearman rho
         best_lambda = self.lambda_reg
         best_rho = -np.inf
+        best_raw_flat: np.ndarray | None = None
         lambda_grid = (
             list(tune_lambdas) if tune_lambdas is not None else [self.lambda_reg]
         )
 
         for lam in lambda_grid:
             self._factorize(lam)
-            raw_flat = np.concatenate(
-                [
-                    self._score_feature_array(d, n)
-                    for d, n in zip(cached_descs, cached_nums)
-                ]
+            raw_flat = self._score_feature_tensor(
+                all_descs_t, all_nums, self.cholesky_factors
             )
             rho_sum = 0.0
             w_sum = 0
@@ -565,13 +1014,22 @@ class PerElementLLPR:
             if np.isfinite(score_rho) and score_rho > best_rho:
                 best_rho = score_rho
                 best_lambda = float(lam)
+                best_raw_flat = raw_flat
 
-        # Finalize Cholesky factors at best_lambda and cache raw scores once
+        # Finalize Cholesky factors at best_lambda and reuse cached raw scores when available
         self._factorize(best_lambda)
-        raw_per_config = [
-            self._score_feature_array(d, n) for d, n in zip(cached_descs, cached_nums)
-        ]
-        raw_atom_flat = np.concatenate(raw_per_config)
+        raw_atom_flat = (
+            best_raw_flat
+            if best_raw_flat is not None
+            else self._score_feature_tensor(
+                all_descs_t, all_nums, self.cholesky_factors
+            )
+        )
+        raw_per_config = (
+            list(np.split(raw_atom_flat, config_splits))
+            if len(cached_nums) > 1
+            else [raw_atom_flat]
+        )
 
         spearman_by_z: dict[int, float] = {}
         for z in unique_z:
@@ -602,7 +1060,7 @@ class PerElementLLPR:
             # Apply element-specific calibration BEFORE max-pooling across active atoms
             cal_per_config = [
                 self._apply_atom_calibration(r, n, q_atom, q_atom_by_z)
-                for r, n in zip(raw_per_config, cached_nums)
+                for r, n in zip(raw_per_config, cached_nums, strict=False)
             ]
             val_atom_bounds = np.concatenate(cal_per_config)
             pre_struct_max = np.array(
@@ -656,6 +1114,7 @@ class PerElementLLPR:
                     for delta in delta_list
                 },
             }
+        self.element_metrics = per_element
 
         logger.info(
             "Calibrated PerElementLLPR on %d configs | best_lambda=%.1e | deltas=%s | coverage=%s",
@@ -701,6 +1160,21 @@ class PerElementLLPR:
             }
             for delta, entry in self.calibrations.items()
         }
+        pure_element_metrics = {
+            int(z): {
+                "n_atoms": int(stats["n_atoms"]),
+                "mae": float(stats["mae"]),
+                "p90": float(stats["p90"]),
+                "max_err": float(stats["max_err"]),
+                "spearman": (
+                    None if stats.get("spearman") is None else float(stats["spearman"])
+                ),
+                "q_atom": {
+                    float(d): float(q) for d, q in stats.get("q_atom", {}).items()
+                },
+            }
+            for z, stats in self.element_metrics.items()
+        }
         payload = {
             "lambda_reg": float(self.lambda_reg),
             "invariants_only": bool(self.invariants_only),
@@ -709,6 +1183,7 @@ class PerElementLLPR:
             "eps": float(self.eps),
             "atom_counts": {int(z): int(c) for z, c in self.atom_counts.items()},
             "calibrations": pure_calibrations,
+            "element_metrics": pure_element_metrics,
             "gram_matrices": {
                 int(z): g.detach().to(device="cpu", dtype=torch.float64)
                 for z, g in self.gram_matrices.items()
@@ -755,6 +1230,21 @@ class PerElementLLPR:
                 "q_struct": float(entry["q_struct"]),
             }
             for delta, entry in payload.get("calibrations", {}).items()
+        }
+        obj.element_metrics = {
+            int(z): {
+                "n_atoms": int(stats["n_atoms"]),
+                "mae": float(stats["mae"]),
+                "p90": float(stats["p90"]),
+                "max_err": float(stats["max_err"]),
+                "spearman": (
+                    None if stats.get("spearman") is None else float(stats["spearman"])
+                ),
+                "q_atom": {
+                    float(d): float(q) for d, q in stats.get("q_atom", {}).items()
+                },
+            }
+            for z, stats in payload.get("element_metrics", {}).items()
         }
         obj.gram_matrices = {
             int(z): g.to(device=device, dtype=torch.float64)

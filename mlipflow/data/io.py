@@ -2,19 +2,96 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import sys
 from pathlib import Path
 
 from ase.io import read, write
 
 
-def setup_logging():
-    logging.basicConfig(
-        filename="LOG.log",
-        filemode="a",
-        level=logging.DEBUG,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+def _make_file_handler(
+    target_log: Path, formatter: logging.Formatter, *, explicit: bool
+) -> logging.FileHandler | None:
+    """Create the ``mlipflow`` file handler, tolerating unusable implicit defaults.
+
+    An implicit (default) log file is skipped when the host application already
+    configured root logging or when the location is not writable. Explicit paths
+    always raise on failure.
+    """
+    if not explicit:
+        if any(
+            type(h).__name__ != "LogCaptureHandler"
+            for h in logging.getLogger().handlers
+        ):
+            return None
+        try:
+            handler = logging.FileHandler(str(target_log), mode="a")
+        except OSError as exc:
+            print(  # noqa: T201
+                f"mlipflow: log file {str(target_log)!r} unavailable ({exc}); "
+                "continuing without file logging.",
+                file=sys.stderr,
+            )
+            return None
+    else:
+        handler = logging.FileHandler(str(target_log), mode="a")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(formatter)
+    handler._mlipflow_file_handler = True  # type: ignore[attr-defined]
+    return handler
+
+
+def setup_logging(
+    log_file: str | Path | None = None, console_level: int = logging.INFO
+) -> logging.Logger:
+    """Configure idempotent file and console logging on the ``mlipflow`` logger."""
+    pkg_logger = logging.getLogger("mlipflow")
+    pkg_logger.setLevel(logging.DEBUG)
+    pkg_logger.propagate = True
+
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    existing_file_handlers = [
+        h for h in pkg_logger.handlers if getattr(h, "_mlipflow_file_handler", False)
+    ]
+    target_log = (
+        Path(log_file)
+        if log_file is not None
+        else Path(os.environ.get("MLIPFLOW_LOG_FILE", "LOG.log"))
     )
+    if log_file is not None:
+        # An explicit request replaces handlers writing elsewhere.
+        target_abs = target_log.resolve()
+        for handler in list(existing_file_handlers):
+            if Path(getattr(handler, "baseFilename", "")).resolve() != target_abs:
+                pkg_logger.removeHandler(handler)
+                handler.close()
+                existing_file_handlers.remove(handler)
+    if not existing_file_handlers:
+        file_handler = _make_file_handler(
+            target_log, formatter, explicit=log_file is not None
+        )
+        if file_handler is not None:
+            pkg_logger.addHandler(file_handler)
+
+    has_stream_handler = any(
+        getattr(h, "_mlipflow_stream_handler", False) for h in pkg_logger.handlers
+    )
+    root_has_stream = any(
+        isinstance(h, logging.StreamHandler)
+        and not isinstance(h, logging.FileHandler)
+        and type(h).__name__ != "LogCaptureHandler"
+        for h in logging.getLogger().handlers
+    )
+    if not has_stream_handler and not root_has_stream:
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setLevel(console_level)
+        stream_handler.setFormatter(formatter)
+        stream_handler._mlipflow_stream_handler = True  # type: ignore[attr-defined]
+        pkg_logger.addHandler(stream_handler)
+
+    return pkg_logger
 
 
 def get_model_name(mlip_dir: str, fit_idx: int, mlip_prefix: str) -> str:

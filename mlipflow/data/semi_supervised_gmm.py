@@ -8,7 +8,6 @@ import torch
 from mace.calculators import MACECalculator
 from wfl.configset import ConfigSet
 
-from mlipflow.data import setup_logging
 from mlipflow.data.gmm import (
     compute_descriptors,
     evaluate_structure_cluster_probability,
@@ -24,7 +23,6 @@ if TYPE_CHECKING:
 
     from mlipflow.strategies.mlip import MACEModel
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -230,7 +228,7 @@ class GMMLabelChecker:
             true_labels.extend([species] * num_atoms)
 
         # Count occurences of (species, comp) pairs
-        counts = Counter(zip(true_labels, preds.tolist()))
+        counts = Counter(zip(true_labels, preds.tolist(), strict=False))
 
         # For each species, find the dominant component
         species_to_comp = {}
@@ -310,7 +308,7 @@ class GMMLabelChecker:
         uncertain_configs = []
 
         for config, comp, certainty in zip(
-            self.pool_configs, struct_preds, pool_certainty_1.tolist()
+            self.pool_configs, struct_preds, pool_certainty_1.tolist(), strict=False
         ):
             # Attach certainty score
             config.info["gmm_certainty"] = certainty

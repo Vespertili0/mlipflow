@@ -4,7 +4,6 @@ import logging
 
 from langgraph.graph import END, START, StateGraph
 
-from mlipflow.data import setup_logging
 from mlipflow.graphflow.nodes import (
     EnsembleState,
     assess_n_select,
@@ -12,20 +11,22 @@ from mlipflow.graphflow.nodes import (
     run_apply_basin_constraints,
     run_config_fps_selection,
     run_config_uncertainty_selection,
+    run_convergence_check,
     run_dft_sp_chunked,
     run_generate_neb_pairs,
     run_mace_fit,
     run_mlip_sp,
     run_mlip_structure_generation,
+    run_post_fit_calibration,
     run_rattle_perturbation,
     run_rematch_basin_collapse,
     run_topology_relabel,
     switch_to_neb_generation,
     switch_to_opt_generation,
     switch_to_pathmd_generation,
+    validate_llpr_artefact,
 )
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -48,18 +49,19 @@ def execute_dft_single_point_block():
 
 def execute_mlip_training_block():
     """
-    Workflow to prepare, run, postprocess MLIP training.
+    Workflow to prepare, run, calibrate, and check convergence of MLIP training.
     """
     logger.info("...Executing MLIP training block...")
     graph = StateGraph(EnsembleState)
 
-    # graph.add_node('prepare_data', prepare_train_test_sets)
     graph.add_node("train_mace", run_mace_fit)
-    # graph.add_node('', )
+    graph.add_node("calibrate_llpr", run_post_fit_calibration)
+    graph.add_node("check_convergence", run_convergence_check)
 
     graph.add_edge(START, "train_mace")
-    # graph.add_edge('train_mace', 'eval_mlip')
-    graph.add_edge("train_mace", END)
+    graph.add_edge("train_mace", "calibrate_llpr")
+    graph.add_edge("calibrate_llpr", "check_convergence")
+    graph.add_edge("check_convergence", END)
 
     return graph.compile()
 
@@ -109,6 +111,7 @@ def execute_opt_neb_combination_block():
     logger.info("...Executing opt-neb combination block...")
     graph = StateGraph(EnsembleState)
 
+    graph.add_node("validate_llpr", validate_llpr_artefact)
     graph.add_node("rattle_perturb", run_rattle_perturbation)
     graph.add_node("run_optimisation", run_mlip_structure_generation)
     graph.add_node("check_config_labels", run_topology_relabel)
@@ -119,7 +122,8 @@ def execute_opt_neb_combination_block():
     graph.add_node("mlip_sp", run_mlip_sp)
     graph.add_node("select_configs", run_config_uncertainty_selection)
 
-    graph.add_edge(START, "rattle_perturb")
+    graph.add_edge(START, "validate_llpr")
+    graph.add_edge("validate_llpr", "rattle_perturb")
     graph.add_edge("rattle_perturb", "run_optimisation")
     graph.add_edge("run_optimisation", "check_config_labels")
     graph.add_edge("check_config_labels", "basin_collapse")

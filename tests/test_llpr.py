@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -441,4 +442,480 @@ def test_llpr_real_mace_model_and_slab_data(tmp_path):
     )
     assert float(np.median(rattled_struct_scores)) > float(
         np.median(train_struct_scores)
+    )
+
+
+class _ConstantForceCalculator:
+    """Minimal ASE-like calculator returning deterministic forces for testing."""
+
+    def __init__(self, forces_map: dict[int, np.ndarray]):
+        self.forces_map = forces_map
+        self.call_count = 0
+
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+        self.call_count += 1
+        tag = int(atoms.info["frame_id"])
+        return self.forces_map[tag]
+
+
+def test_llpr_calibrate_pred_forces_key_none_ignores_stale_forces(tmp_path):
+    """Verify pred_forces_key=None forces fresh force_calc evaluation over stale MACE_forces."""
+    rng = np.random.default_rng(314)
+    D = 6
+    desc_calc = _FakeMACECalculator(feature_dim=D)
+
+    train_configs = [
+        _make_synthetic_atoms(["Cu", "O"], rng.normal(size=(2, D))) for _ in range(12)
+    ]
+    val_configs = []
+    fresh_forces: dict[int, np.ndarray] = {}
+    for i in range(10):
+        at = _make_synthetic_atoms(["Cu", "O"], rng.normal(size=(2, D)))
+        at.info["frame_id"] = i
+        f_dft = np.array([[10.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=np.float64)
+        # Stale MACE_forces -> huge bogus error (10.0 eV/A)
+        at.arrays["MACE_forces"] = np.zeros((2, 3), dtype=np.float64)
+        at.arrays["DFT_forces"] = f_dft
+        # Fresh v_k forces -> small true error (0.05 eV/A)
+        fresh_forces[i] = f_dft - np.array(
+            [[0.05, 0.0, 0.0], [0.05, 0.0, 0.0]], dtype=np.float64
+        )
+        val_configs.append(at)
+
+    fresh_calc = _ConstantForceCalculator(fresh_forces)
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, desc_calc)
+    diag = llpr.calibrate(
+        val_configs,
+        desc_calc,
+        force_calc=fresh_calc,
+        pred_forces_key=None,
+        tune_lambdas=(1e-4,),
+        deltas=(0.50, 0.20, 0.10),
+    )
+
+    assert fresh_calc.call_count == len(val_configs)
+    np.testing.assert_allclose(diag["val_atom_errors"], 0.05, rtol=1e-12, atol=1e-12)
+    assert llpr.element_metrics == diag["per_element"]
+    assert set(llpr.element_metrics.keys()) == {8, 29}
+    assert llpr.element_metrics[8]["mae"] == pytest.approx(0.05)
+
+    # Save & reload preserves element_metrics with weights_only=True
+    uq_path = tmp_path / "metrics_llpr.pt"
+    llpr.save(uq_path)
+    raw = torch.load(str(uq_path), map_location="cpu", weights_only=True)
+    assert "element_metrics" in raw
+
+    reloaded = PerElementLLPR.load(uq_path, device="cpu")
+    assert reloaded.element_metrics[8]["mae"] == pytest.approx(0.05)
+    assert reloaded.element_metrics[29]["p90"] == pytest.approx(0.05)
+
+    # Legacy payload without element_metrics still loads cleanly
+    raw.pop("element_metrics")
+    legacy_path = tmp_path / "legacy_llpr.pt"
+    torch.save(raw, str(legacy_path))
+    reloaded_legacy = PerElementLLPR.load(legacy_path, device="cpu")
+    assert reloaded_legacy.element_metrics == {}
+
+
+def test_llpr_select_sequential_batch_suppresses_duplicates_and_preserves_state():
+    """Verify greedy Gram/Cholesky updates suppress duplicate OOD clusters and leave llpr immutable."""
+    D = 6
+    calc = _FakeMACECalculator(feature_dim=D)
+
+    # Training spans dims 0 and 1 cleanly for Cu (29) and O (8)
+    rng = np.random.default_rng(7)
+    train_configs = []
+    for _ in range(30):
+        descs = np.zeros((2, D), dtype=np.float64)
+        descs[:, :2] = rng.normal(0.0, 1.0, size=(2, 2))
+        train_configs.append(_make_synthetic_atoms(["Cu", "O"], descs))
+
+    # Calibrate with small in-distribution errors (~0.02 eV/A)
+    val_configs = []
+    for _ in range(20):
+        descs = np.zeros((2, D), dtype=np.float64)
+        descs[:, :2] = rng.normal(0.0, 1.0, size=(2, 2))
+        val_configs.append(
+            _make_synthetic_atoms(["Cu", "O"], descs, err_norms=np.array([0.02, 0.02]))
+        )
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, calc)
+    llpr.calibrate(val_configs, calc, tune_lambdas=(1e-4,), deltas=(0.50, 0.20, 0.10))
+
+    # Snapshot fitted state to assert strict immutability
+    orig_grams = {z: g.clone() for z, g in llpr.gram_matrices.items()}
+    orig_chols = {z: c.clone() for z, c in llpr.cholesky_factors.items()}
+
+    # Build pool:
+    # 0: in-distribution (below tol)
+    # 1, 2, 3: 3 identical copies of OOD direction A (dim 2)
+    # 4, 5: 2 identical copies of OOD direction B (dim 3, orthogonal to A)
+    def _vec(dim_idx: int, mag: float = 2.0) -> np.ndarray:
+        arr = np.zeros((2, D), dtype=np.float64)
+        arr[:, dim_idx] = mag
+        return arr
+
+    in_dist = np.zeros((2, D), dtype=np.float64)
+    in_dist[:, 0] = 0.5
+    pool_descs = [
+        in_dist,
+        _vec(2, 2.0),
+        _vec(2, 2.0),
+        _vec(2, 2.0),
+        _vec(3, 1.8),
+        _vec(3, 1.8),
+    ]
+    pool_nums = [np.array([29, 8], dtype=int) for _ in pool_descs]
+
+    selected = llpr.select_sequential_batch(
+        candidate_descs=pool_descs,
+        candidate_numbers=pool_nums,
+        force_tol_eVA=0.10,
+        delta=0.50,
+    )
+
+    # Exactly 1 representative from cluster A (idx 1) and 1 from cluster B (idx 4)
+    assert selected == [1, 4]
+
+    # Fitted LLPR state must be completely untouched
+    for z, orig_g in orig_grams.items():
+        assert torch.equal(llpr.gram_matrices[z], orig_g)
+        assert torch.equal(llpr.cholesky_factors[z], orig_chols[z])
+
+
+def test_llpr_select_sequential_batch_unseen_element_and_top_k_fallback():
+    """Verify unseen-element inf handling and greedy diverse top-K fallback."""
+    D = 4
+    calc = _FakeMACECalculator(feature_dim=D)
+    eye = np.eye(D, dtype=np.float64)
+
+    # Trained ONLY on Cu (29)
+    train_configs = [
+        _make_synthetic_atoms(["Cu"], eye[i % D : i % D + 1]) for i in range(16)
+    ]
+    val_configs = [
+        _make_synthetic_atoms(
+            ["Cu"], eye[i % D : i % D + 1], err_norms=np.array([0.02])
+        )
+        for i in range(16)
+    ]
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, calc)
+    llpr.calibrate(val_configs, calc, tune_lambdas=(1e-4,), deltas=(0.50, 0.20, 0.10))
+
+    # Pool with duplicate unseen-element H (Z=1) environments along e0 + orthogonal H along e1
+    pool_descs = [
+        eye[0:1],  # idx 0: Cu in-dist
+        eye[0:1],  # idx 1: unseen H along e0
+        eye[0:1],  # idx 2: duplicate unseen H along e0
+        eye[1:2],  # idx 3: orthogonal unseen H along e1
+    ]
+    pool_nums = [np.array([29]), np.array([1]), np.array([1]), np.array([1])]
+
+    selected = llpr.select_sequential_batch(
+        candidate_descs=pool_descs,
+        candidate_numbers=pool_nums,
+        force_tol_eVA=0.10,
+        delta=0.50,
+    )
+    # idx 1 (H along e0) picked first (inf), idx 2 suppressed, idx 3 (orthogonal H along e1) picked
+    assert selected == [1, 3]
+
+    # Top-K fallback mode on all-below-threshold pool picks diverse directions rather than duplicates
+    fallback_descs = [
+        0.5 * eye[0:1],  # idx 0: cluster e0
+        0.5 * eye[0:1],  # idx 1: duplicate cluster e0
+        0.49 * eye[1:2],  # idx 2: cluster e1 (slightly lower initial score than idx 1)
+    ]
+    fallback_nums = [np.array([29]) for _ in fallback_descs]
+    fallback_selected = llpr.select_sequential_batch(
+        candidate_descs=fallback_descs,
+        candidate_numbers=fallback_nums,
+        force_tol_eVA=10.0,
+        delta=0.50,
+        top_k=2,
+    )
+    # Greedy update after picking idx 0 lowers idx 1 below idx 2 -> picks [0, 2]
+    assert fallback_selected == [0, 2]
+
+
+def test_llpr_score_atoms_multi_delta_single_pass_and_missing_delta():
+    """Verify score_atoms_multi_delta calls get_descriptors once, matches score_atoms, and returns None for uncalibrated deltas."""
+    rng = np.random.default_rng(55)
+    D = 6
+
+    class _CountingCalc(_FakeMACECalculator):
+        def __init__(self, feature_dim: int = 6):
+            super().__init__(feature_dim=feature_dim)
+            self.calls = 0
+
+        def get_descriptors(
+            self, atoms: Atoms, invariants_only: bool = True
+        ) -> np.ndarray:
+            self.calls += 1
+            return super().get_descriptors(atoms, invariants_only=invariants_only)
+
+    calc = _CountingCalc(feature_dim=D)
+    train_configs = [
+        _make_synthetic_atoms(
+            ["Cu", "Cu", "O"], rng.normal(size=(3, D)), fixed_indices=[0]
+        )
+        for _ in range(15)
+    ]
+    val_configs = [
+        _make_synthetic_atoms(
+            ["Cu", "Cu", "O"],
+            rng.normal(size=(3, D)),
+            err_norms=rng.uniform(0.02, 0.15, size=3),
+            fixed_indices=[0],
+        )
+        for _ in range(20)
+    ]
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, calc)
+    # Calibrate ONLY at 0.50 and 0.20 (deliberately omit 0.10 to test missing optional delta)
+    llpr.calibrate(val_configs, calc, tune_lambdas=(1e-4,), deltas=(0.50, 0.20))
+
+    probe = _make_synthetic_atoms(
+        ["Cu", "Cu", "O"], rng.normal(size=(3, D)), fixed_indices=[0]
+    )
+
+    calc.calls = 0
+    multi = llpr.score_atoms_multi_delta(probe, calc, deltas=(0.50, 0.20, 0.10))
+    assert calc.calls == 1
+    assert set(multi.keys()) == {0.50, 0.20, 0.10}
+    assert multi[0.10] is None
+
+    for delta in (0.50, 0.20):
+        ref_atom, ref_struct = llpr.score_atoms(
+            probe, calc, calibrated=True, delta=delta
+        )
+        got_atom, got_struct = multi[delta]
+        np.testing.assert_allclose(got_atom, ref_atom, rtol=1e-12, atol=1e-12)
+        assert got_struct == pytest.approx(ref_struct, rel=1e-12, abs=1e-12)
+        assert got_atom[0] == 0.0
+
+
+def test_llpr_lazy_greedy_matches_eager_and_reduces_solves():
+    """Verify Lazy Greedy matches eager sequential selection and cuts solve_triangular calls."""
+    D = 8
+    calc = _FakeMACECalculator(feature_dim=D)
+    rng = np.random.default_rng(19)
+
+    train_configs = []
+    for _ in range(25):
+        descs = np.zeros((2, D), dtype=np.float64)
+        descs[:, :2] = rng.normal(0.0, 1.0, size=(2, 2))
+        train_configs.append(_make_synthetic_atoms(["Cu", "O"], descs))
+
+    val_configs = []
+    for _ in range(20):
+        descs = np.zeros((2, D), dtype=np.float64)
+        descs[:, :2] = rng.normal(0.0, 1.0, size=(2, 2))
+        val_configs.append(
+            _make_synthetic_atoms(["Cu", "O"], descs, err_norms=np.array([0.02, 0.02]))
+        )
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, calc)
+    llpr.calibrate(val_configs, calc, tune_lambdas=(1e-4,), deltas=(0.50,))
+
+    # Build diverse pool with duplicate clusters, exact ties, and an unseen element H
+    pool_descs: list[np.ndarray] = []
+    pool_nums: list[np.ndarray] = []
+    for dim in (2, 3, 4, 5):
+        for copy_idx in range(6):
+            arr = np.zeros((2, D), dtype=np.float64)
+            arr[:, dim] = 2.0 - 0.05 * (dim - 2)
+            # Duplicate exact score on copies 0 and 1 to exercise lowest-idx tie-breaking
+            if copy_idx >= 2:
+                arr[:, dim] *= 0.99
+            pool_descs.append(arr)
+            pool_nums.append(np.array([29, 8], dtype=int))
+    # Add two unseen H candidates
+    h_arr = np.zeros((1, D), dtype=np.float64)
+    h_arr[0, 6] = 1.5
+    pool_descs.extend([h_arr.copy(), h_arr.copy()])
+    pool_nums.extend([np.array([1], dtype=int), np.array([1], dtype=int)])
+
+    def _eager_reference(
+        force_tol_eVA: float,
+        top_k: int | None = None,
+        max_select_count: int | None = None,
+    ) -> list[int]:
+        cal = llpr.get_calibration(0.50)
+        q_atom = float(cal["q_atom"])
+        q_atom_by_z = dict(cal["q_atom_by_z"])
+        q_struct = float(cal["q_struct"])
+        work_grams = {z: g.detach().clone() for z, g in llpr.gram_matrices.items()}
+        work_chols = {z: c.detach().clone() for z, c in llpr.cholesky_factors.items()}
+        sigma2_by_z = {
+            z: llpr._compute_sigma2(g, llpr.lambda_reg)
+            for z, g in llpr.gram_matrices.items()
+        }
+        cand_feats = [torch.as_tensor(d, dtype=torch.float64) for d in pool_descs]
+
+        def _score(i: int) -> float:
+            raw = llpr._score_feature_tensor(cand_feats[i], pool_nums[i], work_chols)
+            cal_atom = llpr._apply_atom_calibration(
+                raw, pool_nums[i], q_atom, q_atom_by_z
+            )
+            return q_struct * float(np.max(cal_atom))
+
+        scores = [_score(i) for i in range(len(pool_descs))]
+        if top_k is not None:
+            rem = list(range(len(pool_descs)))
+            limit = min(top_k, len(pool_descs))
+        else:
+            rem = [i for i, s in enumerate(scores) if s > force_tol_eVA]
+            limit = max_select_count
+
+        picks: list[int] = []
+        while rem:
+            if limit is not None and len(picks) >= limit:
+                break
+            best = max(rem, key=lambda idx: (scores[idx], -idx))
+            picks.append(best)
+            rem.remove(best)
+            if not rem or (limit is not None and len(picks) >= limit):
+                break
+            updated = set()
+            for z in np.unique(pool_nums[best]):
+                z_int = int(z)
+                fz = cand_feats[best][
+                    torch.as_tensor(pool_nums[best] == z_int, dtype=torch.bool)
+                ]
+                gram_up = fz.T @ fz
+                if z_int not in work_grams:
+                    work_grams[z_int] = gram_up
+                    sigma2_by_z[z_int] = llpr._compute_sigma2(
+                        work_grams[z_int], llpr.lambda_reg
+                    )
+                else:
+                    work_grams[z_int] = work_grams[z_int] + gram_up
+                work_chols[z_int] = llpr._factorize_gram(
+                    work_grams[z_int], sigma2_by_z[z_int]
+                )
+                updated.add(z_int)
+            for idx in rem:
+                if {int(z) for z in np.unique(pool_nums[idx])} & updated:
+                    scores[idx] = _score(idx)
+            if top_k is None:
+                rem = [idx for idx in rem if scores[idx] > force_tol_eVA]
+        return picks
+
+    # 1. Exact parity in threshold mode + strictly fewer solve_triangular calls than eager
+    expected_tol = _eager_reference(force_tol_eVA=0.10)
+    solve_calls = 0
+    orig_solve = torch.linalg.solve_triangular
+
+    def _spy_solve(*args, **kwargs):
+        nonlocal solve_calls
+        solve_calls += 1
+        return orig_solve(*args, **kwargs)
+
+    with patch("torch.linalg.solve_triangular", side_effect=_spy_solve):
+        got_tol = llpr.select_sequential_batch(
+            candidate_descs=pool_descs,
+            candidate_numbers=pool_nums,
+            force_tol_eVA=0.10,
+            delta=0.50,
+            log_interval=1,
+        )
+    assert got_tol == expected_tol
+    assert (
+        solve_calls < 60
+    )  # Eager over ~26 candidates x 2 elements would take >100 calls
+
+    # 2. Exact parity for top_k, max_select_count, and explicit initial_scores
+    assert llpr.select_sequential_batch(
+        pool_descs, pool_nums, force_tol_eVA=10.0, delta=0.50, top_k=3
+    ) == _eager_reference(force_tol_eVA=10.0, top_k=3)
+    assert llpr.select_sequential_batch(
+        pool_descs, pool_nums, force_tol_eVA=0.10, delta=0.50, max_select_count=2
+    ) == _eager_reference(force_tol_eVA=0.10, max_select_count=2)
+
+    init_scores = [
+        float(
+            llpr._apply_atom_calibration(
+                llpr._score_feature_tensor(
+                    torch.as_tensor(d, dtype=torch.float64), n, llpr.cholesky_factors
+                ),
+                n,
+                float(llpr.get_calibration(0.50)["q_atom"]),
+                llpr.get_calibration(0.50)["q_atom_by_z"],
+            ).max()
+        )
+        * float(llpr.get_calibration(0.50)["q_struct"])
+        for d, n in zip(pool_descs, pool_nums, strict=True)
+    ]
+    assert (
+        llpr.select_sequential_batch(
+            pool_descs,
+            pool_nums,
+            force_tol_eVA=0.10,
+            delta=0.50,
+            initial_scores=init_scores,
+        )
+        == expected_tol
+    )
+
+
+def test_llpr_select_sequential_batch_nan_and_thread_cap_restore(caplog):
+    """Verify NaN candidates are skipped with warning and torch CPU thread count is restored."""
+    D = 4
+    calc = _FakeMACECalculator(feature_dim=D)
+    eye = np.eye(D, dtype=np.float64)
+    train_configs = [
+        _make_synthetic_atoms(["Cu"], eye[i % D : i % D + 1]) for i in range(8)
+    ]
+    val_configs = [
+        _make_synthetic_atoms(
+            ["Cu"], eye[i % D : i % D + 1], err_norms=np.array([0.02])
+        )
+        for i in range(8)
+    ]
+
+    llpr = PerElementLLPR(lambda_reg=1e-4, device="cpu")
+    llpr.fit(train_configs, calc)
+    llpr.calibrate(val_configs, calc, tune_lambdas=(1e-4,), deltas=(0.50,))
+
+    nan_desc = np.full((1, D), np.nan, dtype=np.float64)
+    valid_desc = 5.0 * eye[0:1]
+    orig_threads = torch.get_num_threads()
+    if orig_threads < 6:
+        torch.set_num_threads(6)
+    expected_restore = torch.get_num_threads()
+
+    try:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="mlipflow.data.llpr"):
+            selected = llpr.select_sequential_batch(
+                candidate_descs=[nan_desc, valid_desc],
+                candidate_numbers=[np.array([29]), np.array([29])],
+                force_tol_eVA=0.01,
+                delta=0.50,
+            )
+        assert selected == [1]
+        assert any("NaN" in rec.message for rec in caplog.records)
+        assert torch.get_num_threads() == expected_restore
+    finally:
+        torch.set_num_threads(orig_threads)
+
+
+def test_uq_scope_signature_equivalence_and_difference():
+    """Verify equivalent atom requests share a signature and different ones do not."""
+    from mlipflow.data.llpr import uq_scope_signature
+
+    at = Atoms("H3", positions=np.arange(9, dtype=float).reshape(3, 3))
+    assert uq_scope_signature(at, None) == uq_scope_signature(at, slice(None))
+    assert uq_scope_signature(at, [0]) != uq_scope_signature(at, None)
+    at.set_constraint(FixAtoms(indices=[0]))
+    assert uq_scope_signature(at, None, exclude_fixed=True) != uq_scope_signature(
+        at, None, exclude_fixed=False
     )
