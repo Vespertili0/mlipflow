@@ -20,8 +20,8 @@ def _make_file_handler(
     always raise on failure.
     """
     if not explicit:
-        if logging.getLogger().handlers and not any(
-            type(h).__name__ == "LogCaptureHandler"
+        if any(
+            type(h).__name__ != "LogCaptureHandler"
             for h in logging.getLogger().handlers
         ):
             return None
