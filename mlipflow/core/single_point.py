@@ -1,16 +1,171 @@
 from __future__ import annotations
 
 import logging
+import tempfile
+from contextlib import ExitStack
+from itertools import islice
+from pathlib import Path
+from typing import Any
 
-from ase.io import read
 from wfl.autoparallelize import AutoparaInfo
 from wfl.calculators.generic import calculate as generic_calc
 from wfl.configset import ConfigSet, OutputSpec
 
-from mlipflow.data import clean_up, merge_clean_chunks, setup_logging
+from mlipflow.data import clean_up, merge_clean_chunks
 
-setup_logging()
 logger = logging.getLogger(__name__)
+
+
+def resolve_calculator_output_prefix(calculator: Any, default_prefix: str) -> str:
+    """Resolve the effective ``output_prefix`` for a calculator recipe or instance.
+
+    Uses a duck-typed protocol so ``mlipflow.core`` remains decoupled from
+    specific calculator adapters:
+
+    - For ``(cls, args, kwargs)`` recipes, invokes
+      ``cls.resolve_output_prefix_from_kwargs(default_prefix, **kwargs)`` if present.
+    - For live calculator instances, invokes
+      ``calculator.resolve_output_prefix(default_prefix)`` if present.
+    - Otherwise returns ``default_prefix`` unchanged.
+
+    Parameters
+    ----------
+    calculator : tuple or Calculator
+        Pickle-safe ``(cls, args, kwargs)`` recipe or live ASE calculator instance.
+    default_prefix : str
+        Caller-requested output prefix (e.g. ``"MACE_"``).
+
+    Returns
+    -------
+    str
+        Effective output prefix to pass to ``wfl`` result serialization.
+    """
+    if isinstance(calculator, tuple) and len(calculator) >= 3:
+        calc_cls, calc_kwargs = calculator[0], calculator[2]
+        resolver = getattr(calc_cls, "resolve_output_prefix_from_kwargs", None)
+        if callable(resolver) and isinstance(calc_kwargs, dict):
+            return str(resolver(default_prefix, **calc_kwargs))
+    resolver = getattr(calculator, "resolve_output_prefix", None)
+    if callable(resolver):
+        return str(resolver(default_prefix))
+    return default_prefix
+
+
+def _adapt_calculator_for_output_prefix(calculator: Any, output_prefix: str) -> Any:
+    """Adapt a calculator recipe or instance so it will not collide with ``wfl`` output keys."""
+    if isinstance(calculator, tuple) and len(calculator) >= 3:
+        calc_cls, calc_args, calc_kwargs = calculator[0], calculator[1], calculator[2]
+        adapter = getattr(calc_cls, "adapt_kwargs_for_output_prefix", None)
+        if callable(adapter) and isinstance(calc_kwargs, dict):
+            adapted_kwargs = adapter(output_prefix, **calc_kwargs)
+            return (calc_cls, calc_args, adapted_kwargs, *calculator[3:])
+    adapter = getattr(calculator, "with_output_prefix", None)
+    if callable(adapter):
+        return adapter(output_prefix)
+    return calculator
+
+
+def _is_file_backed_input(in_file: Any) -> bool:
+    """Return True if ``in_file`` is a path or non-empty sequence of paths."""
+    return isinstance(in_file, str | Path) or (
+        isinstance(in_file, list | tuple)
+        and len(in_file) >= 1
+        and all(isinstance(p, str | Path) for p in in_file)
+    )
+
+
+def _xyz_file_may_have_keys(path: str | Path, keys: tuple[str, ...]) -> bool | None:
+    """Return False if an extxyz file's frame headers contain none of ``keys``, True if any match, or None on fallback."""
+    p = Path(path)
+    if p.suffix.lower() not in {".xyz", ".extxyz"} or not p.exists():
+        return None
+    if p.stat().st_size == 0:
+        return False
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                n_atoms = int(stripped)
+                comment = fh.readline()
+                if not comment:
+                    return None
+                if any(key in comment for key in keys):
+                    return True
+                if sum(1 for _ in islice(fh, n_atoms)) < n_atoms:
+                    return None
+    except (ValueError, OSError):
+        return None
+    return False
+
+
+def _strip_output_prefix_properties(
+    in_file: Any, output_prefix: str, stack: ExitStack
+) -> ConfigSet:
+    """Strip pre-existing ``output_prefix`` properties so ``wfl`` can save results cleanly."""
+    if not output_prefix:
+        return ConfigSet(in_file)
+
+    info_keys = (f"{output_prefix}energy", f"{output_prefix}stress")
+    array_keys = (f"{output_prefix}forces",)
+    all_keys = (*info_keys, *array_keys)
+
+    def _has_conflicting_keys(frames: list[Any]) -> bool:
+        return any(
+            any(key in at.info for key in info_keys)
+            or any(key in at.arrays for key in array_keys)
+            for at in frames
+        )
+
+    def _clean_frame(at: Any) -> Any:
+        at_copy = at.copy()
+        for key in info_keys:
+            at_copy.info.pop(key, None)
+        for key in array_keys:
+            at_copy.arrays.pop(key, None)
+        return at_copy
+
+    is_single_path = isinstance(in_file, str | Path)
+    is_path_seq = (
+        isinstance(in_file, list | tuple)
+        and len(in_file) >= 1
+        and all(isinstance(p, str | Path) for p in in_file)
+    )
+    if is_single_path or is_path_seq:
+        paths = [in_file] if is_single_path else list(in_file)
+        scan_results = [_xyz_file_may_have_keys(p, all_keys) for p in paths]
+        if all(res is False for res in scan_results):
+            return ConfigSet(in_file)
+        file_frames = [
+            [] if res is False else list(ConfigSet(str(p)))
+            for p, res in zip(paths, scan_results, strict=False)
+        ]
+        if not any(_has_conflicting_keys(frames) for frames in file_frames):
+            return ConfigSet(in_file)
+        tmp_dir = stack.enter_context(tempfile.TemporaryDirectory())
+        cleaned_paths: list[str] = []
+        for idx, (p, frames) in enumerate(zip(paths, file_frames, strict=False)):
+            if scan_results[idx] is False:
+                cleaned_paths.append(str(p))
+                continue
+            cleaned_path = Path(tmp_dir) / f"cleaned_{idx}.xyz"
+            cleaned_frames = [_clean_frame(at) for at in frames]
+            if cleaned_frames:
+                OutputSpec(str(cleaned_path), overwrite=True).write(
+                    ConfigSet(cleaned_frames)
+                )
+            else:
+                cleaned_path.touch()
+            cleaned_paths.append(str(cleaned_path))
+        return (
+            ConfigSet(cleaned_paths[0]) if is_single_path else ConfigSet(cleaned_paths)
+        )
+
+    frames = list(ConfigSet(in_file))
+    if not _has_conflicting_keys(frames):
+        return ConfigSet(in_file)
+    return ConfigSet([_clean_frame(at) for at in frames])
 
 
 def run_single_point(
@@ -20,38 +175,62 @@ def run_single_point(
     calculator: tuple,
     remote_info: object = None,
 ) -> None:
-    """
-    Run a single point calculation using the provided calculator.
+    """Run a single-point calculation using the provided calculator.
 
-    Args:
-        in_file (str): Input file path.
-        out_file (str): Output file path.
-        output_prefix (str): Prefix for output properties.
-        calculator (tuple): Calculator tuple (class, args, kwargs).
-        remote_info (object | None): Remote info object. Defaults to None.
-    """
+    When ``calculator`` implements the dual-recording prefix resolution protocol
+    (e.g., ``MACELLPRCalculator(dispersion=True, record_raw_mace=True)``) and
+    ``output_prefix`` matches the calculator's raw prefix (``"MACE_"``), the
+    prefix passed to ``wfl.calculators.generic.calculate`` automatically resolves
+    to ``"MACED3_"`` so ``wfl`` stores dispersion-corrected properties under
+    ``MACED3_*`` while preserving dispersion-free ``MACE_*`` attached by the
+    calculator. Custom prefixes are never rewritten.
 
-    in_config = ConfigSet(in_file)
-    out_config = OutputSpec(out_file)
-    if remote_info is None:
-        generic_calc(
-            inputs=in_config,
-            outputs=out_config,
-            calculator=calculator,
-            output_prefix=output_prefix,
-            properties=["energy", "forces"],
-        )
+    Parameters
+    ----------
+    in_file : str
+        Input file path (or list of Atoms/paths accepted by ``ConfigSet``).
+    out_file : str
+        Output file path.
+    output_prefix : str
+        Base prefix for output properties.
+    calculator : tuple
+        Calculator recipe ``(cls, args, kwargs)`` or live calculator instance.
+    remote_info : object or None, optional
+        Remote execution info for ``wfl`` autoparallelize. Defaults to ``None``.
+    """
+    effective_prefix = resolve_calculator_output_prefix(calculator, output_prefix)
+    effective_calculator = _adapt_calculator_for_output_prefix(
+        calculator, effective_prefix
+    )
+    if (
+        not _is_file_backed_input(in_file)
+        and isinstance(out_file, list)
+        and len(out_file) == 1
+    ):
+        out_config = OutputSpec(out_file[0])
     else:
-        generic_calc(
-            inputs=in_config,
-            outputs=out_config,
-            calculator=calculator,
-            output_prefix=output_prefix,
-            properties=["energy", "forces"],
-            autopara_info=AutoparaInfo(
-                remote_info=remote_info, num_inputs_per_python_subprocess=1
-            ),
-        )
+        out_config = OutputSpec(out_file)
+    with ExitStack() as stack:
+        in_config = _strip_output_prefix_properties(in_file, effective_prefix, stack)
+        if remote_info is None:
+            generic_calc(
+                inputs=in_config,
+                outputs=out_config,
+                calculator=effective_calculator,
+                output_prefix=effective_prefix,
+                properties=["energy", "forces"],
+            )
+        else:
+            generic_calc(
+                inputs=in_config,
+                outputs=out_config,
+                calculator=effective_calculator,
+                output_prefix=effective_prefix,
+                properties=["energy", "forces"],
+                autopara_info=AutoparaInfo(
+                    remote_info=remote_info, num_inputs_per_python_subprocess=1
+                ),
+            )
 
 
 def run_chunked_qe_sp(
@@ -86,29 +265,21 @@ def run_chunked_qe_sp(
     """
     if keep_info_keys is None:
         keep_info_keys = ["DFT_energy"]
-    chunk_list = _chunk_indices(in_file, chunk_size=chunk_size)
-    chunk_files = [f"tmp_{n}.xyz" for n in range(len(chunk_list))]
 
-    logger.info(f"Preparing {len(chunk_list)} batches of {chunk_size} for DFT-SP")
+    # Load all configurations once via ConfigSet
+    all_atoms_list = list(ConfigSet(in_file))
+    n_configs = len(all_atoms_list)
+    chunk_slices = [
+        slice(i, min(i + chunk_size, n_configs))
+        for i in range(0, n_configs, chunk_size)
+    ]
+    chunk_files = [f"tmp_{n}.xyz" for n in range(len(chunk_slices))]
 
-    # Load all configurations once if we are passed a list of files
-    all_atoms_list = None
-    if isinstance(in_file, list):
-        all_atoms_list = list(ConfigSet(in_file))
+    logger.info(f"Preparing {len(chunk_slices)} batches of {chunk_size} for DFT-SP")
 
     # run single point calculations on each chunk
-    for n, chunk in enumerate(chunk_list):
-        if all_atoms_list is not None:
-            if ":" in chunk:
-                parts = chunk.split(":")
-                start = int(parts[0]) if parts[0] else None
-                end = int(parts[1]) if len(parts) > 1 and parts[1] else None
-                step = int(parts[2]) if len(parts) > 2 and parts[2] else None
-                atoms = all_atoms_list[slice(start, end, step)]
-            else:
-                atoms = [all_atoms_list[int(chunk)]]
-        else:
-            atoms = read(in_file, index=chunk)
+    for n, chunk_slice in enumerate(chunk_slices):
+        atoms = all_atoms_list[chunk_slice]
 
         run_single_point(
             in_file=atoms,

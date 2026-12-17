@@ -15,10 +15,8 @@ from wfl.select.by_descriptor import (
 )
 from wfl.select.flat_histogram import biased_select_conf
 
-from mlipflow.data import setup_logging
 from mlipflow.utils import find_robust_elbow
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -160,32 +158,28 @@ class ConfigurationSelector:
         if O_N_sq:
             if prev_selected_descs is not None and len(prev_selected_descs) > 0:
                 lhs = np.vstack([prev_selected_descs, at_descs.T])
-                prev_selected = list(range(len(prev_selected_descs)))
+                n_prev = len(prev_selected_descs)
             else:
                 lhs = at_descs.T
-                prev_selected = []
+                n_prev = 0
 
             similarities = np.matmul(lhs, at_descs)
             similarities[:, exclude_ind_list] = max_similarity + 1.0
 
-            if len(prev_selected) == 0:
+            if n_prev == 0:
                 p = np.ones(similarities.shape[1])
                 p[exclude_ind_list] = 0.0
                 p /= np.sum(p)
-                selected_indices = [self.rng.choice(range(similarities.shape[1]), p=p)]
-                similarities[:, selected_indices[-1]] = max_similarity + 1.0
+                first_idx = self.rng.choice(range(similarities.shape[1]), p=p)
+                selected_indices = [first_idx]
+                sims_to_nearest = similarities[first_idx].copy()
+                sims_to_nearest[first_idx] = max_similarity + 1.0
                 min_distances.append(0.0)
             else:
                 selected_indices = []
+                sims_to_nearest = np.max(similarities[:n_prev], axis=0)
 
             while len(selected_indices) < num:
-                sims_to_nearest = np.max(
-                    similarities[
-                        prev_selected
-                        + [s + len(prev_selected) for s in selected_indices]
-                    ],
-                    axis=0,
-                )
                 farthest_available = np.argmin(sims_to_nearest)
 
                 # Distance capture
@@ -193,28 +187,32 @@ class ConfigurationSelector:
                 min_distances.append(np.sqrt(2.0 * val) if val > 0 else 0.0)
 
                 selected_indices.append(farthest_available)
-                similarities[:, selected_indices[-1]] = max_similarity + 1.0
+                if len(selected_indices) < num:
+                    np.maximum(
+                        sims_to_nearest,
+                        similarities[farthest_available + n_prev],
+                        out=sims_to_nearest,
+                    )
+                    sims_to_nearest[farthest_available] = max_similarity + 1.0
 
         # --- BLOCK: Memory-Efficient Path ---
         else:
             if prev_selected_descs is not None and len(prev_selected_descs) > 0:
                 selected_indices = []
-                similarities_arr = prev_selected_descs @ at_descs
+                sims_to_nearest = np.max(prev_selected_descs @ at_descs, axis=0)
             else:
                 p = np.ones(at_descs.shape[1])
                 p[exclude_ind_list] = 0.0
                 p /= np.sum(p)
-                selected_indices = [self.rng.choice(range(at_descs.shape[1]), p=p)]
-                similarities_arr = np.asarray(
-                    [at_descs[:, selected_indices[-1]].T @ at_descs]
-                )
-                similarities_arr[:, selected_indices[-1]] = max_similarity
+                first_idx = self.rng.choice(range(at_descs.shape[1]), p=p)
+                selected_indices = [first_idx]
+                sims_to_nearest = (at_descs[:, first_idx].T @ at_descs).copy()
+                sims_to_nearest[first_idx] = max_similarity
                 min_distances.append(0.0)
 
-            similarities_arr[:, exclude_ind_list] = max_similarity
+            sims_to_nearest[exclude_ind_list] = max_similarity
 
             while len(selected_indices) < num:
-                sims_to_nearest = np.max(similarities_arr, axis=0)
                 farthest_available = np.argmin(sims_to_nearest)
 
                 # Distance capture
@@ -222,10 +220,11 @@ class ConfigurationSelector:
                 min_distances.append(np.sqrt(2.0 * val) if val > 0 else 0.0)
 
                 selected_indices.append(farthest_available)
-                similarity_row = at_descs[:, selected_indices[-1]].T @ at_descs
-                similarity_row[exclude_ind_list] = max_similarity
-                similarities_arr = np.vstack([similarities_arr, similarity_row])
-                similarities_arr[:, selected_indices[-1]] = max_similarity
+                if len(selected_indices) < num:
+                    similarity_row = at_descs[:, farthest_available].T @ at_descs
+                    np.maximum(sims_to_nearest, similarity_row, out=sims_to_nearest)
+                    sims_to_nearest[exclude_ind_list] = max_similarity
+                    sims_to_nearest[farthest_available] = max_similarity
 
         write_selected_and_clean(
             inputs, outputs, selected_indices, at_descs_info_key, keep_descriptor_info
@@ -427,7 +426,6 @@ class ConfigurationSelector:
 
         if n_optimal is None:
             n_optimal, _distances = self.select_optimal_n(max_n=n_max)
-            # self.plot_elbow(distances, n_optimal)
 
         if info_field is None:
             raise ValueError(

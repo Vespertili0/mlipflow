@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 
@@ -13,14 +14,19 @@ except ImportError:
 
 from ase.md.logger import MDLogger
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
+
+try:
+    from ase.md.velocitydistribution import thermalize_momenta
+except ImportError:
+    thermalize_momenta = None
+
+from ase.parallel import DummyMPI
 from ase.units import fs
 from wfl.autoparallelize import autoparallelize, autoparallelize_docstring
 from wfl.generate.utils import save_config_type
 from wfl.utils.misc import atoms_to_list
 from wfl.utils.parallel import construct_calculator_picklesafe
 from wfl.utils.save_calc_results import at_copy_save_calc_results
-
-# from wfl.generate.md.utils import _get_temperature
 
 
 def _sample_autopara_wrappable(
@@ -121,13 +127,25 @@ def _sample_autopara_wrappable_single(
 
     if temperature_use is not None:
         assert rng is not None
-        MaxwellBoltzmannDistribution(
-            at,
-            temperature_K=temperature_use[0]["T_i"],
-            force_temp=True,
-            communicator=None,
-            rng=rng,
-        )
+        if thermalize_momenta is not None:
+            thermalize_momenta(
+                at,
+                temperature_K=temperature_use[0]["T_i"],
+                exact_temperature=True,
+                comm=DummyMPI(),
+                rng=rng,
+            )
+        else:
+            mb_kwargs: dict = {
+                "temperature_K": temperature_use[0]["T_i"],
+                "force_temp": True,
+                "rng": rng,
+            }
+            if "comm" in inspect.signature(MaxwellBoltzmannDistribution).parameters:
+                mb_kwargs["comm"] = DummyMPI()
+            else:
+                mb_kwargs["communicator"] = None
+            MaxwellBoltzmannDistribution(at, **mb_kwargs)
         Stationary(at, preserve_temperature=True)
 
     # 3. set up integrator parameters
@@ -188,7 +206,7 @@ def _sample_autopara_wrappable_single(
         cur_step += 1
 
     for stage_i, (stage_kwargs, run_kwargs) in enumerate(
-        zip(all_stage_kwargs, all_run_kwargs)
+        zip(all_stage_kwargs, all_run_kwargs, strict=False)
     ):
         if verbose:
             sys.stdout.write(
@@ -311,7 +329,7 @@ autoparallelize_docstring(md, _sample_autopara_wrappable, "Atoms")
 def _get_temperature(temperature_use, temperature_tau, steps):
     if temperature_tau is None and (
         temperature_use is not None
-        and not isinstance(temperature_use, (float, int, np.floating, np.integer))
+        and not isinstance(temperature_use, float | int | np.floating | np.integer)
     ):
         raise RuntimeError(
             f"NVE (temperature_tau is None) can only accept temperature=float for initial T, got {type(temperature_use)}"

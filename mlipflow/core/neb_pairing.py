@@ -10,12 +10,9 @@ from quippy.descriptors import Descriptor
 from wfl.configset import ConfigSet, OutputSpec
 from wfl.map import map as wfl_map
 
-from mlipflow.data import setup_logging
-
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 

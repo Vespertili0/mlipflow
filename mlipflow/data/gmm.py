@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mlipflow.data import setup_logging
 from mlipflow.utils import find_robust_elbow
 
 if TYPE_CHECKING:
@@ -14,7 +13,6 @@ if TYPE_CHECKING:
     import mace.calculators
     import numpy as np
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -44,15 +42,13 @@ class TorchGMM:
             [torch.eye(self.D, device=device, dtype=self.dtype) for _ in range(self.K)]
         )
         self.pi = torch.ones(self.K, device=device, dtype=self.dtype) / self.K
+        self._eye_jitter = (
+            torch.eye(self.D, device=device, dtype=self.dtype) * self.jitter
+        )
 
     def _component_log_pdf(self, x):
         x = x.to(self.dtype)
-        # torch.eye creates a (D, D) identity matrix, multiplied by jitter;
-        # adding to the diagonals of the covariance matrix, sigma, makes it robust
-        sigma_reg = (
-            self.sigma
-            + torch.eye(self.D, device=self.device, dtype=self.dtype) * self.jitter
-        )
+        sigma_reg = self.sigma + self._eye_jitter
         diff = x.unsqueeze(1) - self.mu.unsqueeze(
             0
         )  # Shape: (N, K, D), where N is the number of samples in x
@@ -60,17 +56,13 @@ class TorchGMM:
         # Compute Cholesky decomposition for each component's covariance matrix, LxL^T = sigma_reg
         L = torch.linalg.cholesky(sigma_reg)  # Shape: (K, D, D)
 
-        # Align batch dimensions perfectly for the solver
-        # L becomes (N, K, D, D) and diff becomes (N, K, D, 1)
-        # Resulting 'y' will be shape (N, K, D, 1)
+        # Solve K batched triangular systems L @ Y = diff^T with RHS shape (K, D, N)
         y = torch.linalg.solve_triangular(
-            L.unsqueeze(0).expand(diff.shape[0], -1, -1, -1),
-            diff.unsqueeze(-1),
-            upper=False,
-        )
+            L, diff.permute(1, 2, 0), upper=False
+        )  # Shape: (K, D, N)
 
-        # Calculate quadrance (Mahalanobis distance squared)
-        quadrance = torch.sum(y**2, dim=-2).squeeze(-1)  # Shape: (N, K)
+        # Calculate quadrance (Mahalanobis distance squared): Shape (N, K)
+        quadrance = torch.sum(y**2, dim=1).T
 
         # Calculate log determinant and normalisation constant
         log_det = 2 * torch.sum(torch.log(torch.diagonal(L, dim1=-2, dim2=-1)), dim=-1)
@@ -236,9 +228,12 @@ def train_gmm(
                 best_init_ll = ll
                 best_init_gmm = gmm
 
-        # If we are doing a BIC sweep, calculate BIC and store
+        # If we are doing a BIC sweep, calculate BIC directly from best_init_ll
         if k is None:
-            bic = best_init_gmm.calculate_bic(X_reduced)
+            num_params = current_k * (
+                best_init_gmm.D + best_init_gmm.D * (best_init_gmm.D + 1) / 2
+            ) + (current_k - 1)
+            bic = num_params * math.log(X_reduced.shape[0]) - 2.0 * best_init_ll
             bic_history.append((current_k, bic))
             gmm_history.append(best_init_gmm)
             logger.info(f"  GMM-Fit: K={current_k} (Best of {n_init}) | BIC: {bic:.2f}")
