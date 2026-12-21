@@ -315,8 +315,8 @@ def _sample_autopara_wrappable_kwargs(atoms, calculator, steps, dt, **kwargs):
 def md(*args, **kwargs):
     """Run autoparallelised NVT molecular dynamics trajectories using Langevin or Bussi thermostats.
 
-    Parameters
-    ----------
+    Other Parameters
+    ----------------
     inputs : ConfigSet or list of ase.Atoms
         Input configurations to propagate.
     outputs : OutputSpec

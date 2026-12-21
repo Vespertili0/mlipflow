@@ -142,8 +142,8 @@ def _run_autopara_wrappable(
 def optimise(*args, **kwargs):
     """Run autoparallelised geometry optimisations using ASE ``FIRE``.
 
-    Parameters
-    ----------
+    Other Parameters
+    ----------------
     inputs : ConfigSet or list of ase.Atoms
         Input configurations to relax. Existing ASE constraints are preserved.
     outputs : OutputSpec
