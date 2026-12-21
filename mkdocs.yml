@@ -1,17 +1,28 @@
 site_name: mlipflow
+site_url: https://vespertili0.github.io/mlipflow/
 site_author: Vespertili0
 site_description: >-
   Documentation for mlipflow: A Python Package for Reaction Pathway Exploration using Machine-Learned Interatomic Potentials.
+
 nav:
   - Home: index.md
-  - Installation: install.md
-  - Overview: overview.md
-  - NEB Pairing: neb_pairing.md
+  - Modules:
+    - Overview: modules/index.md
+    - Strategies: modules/strategies.md
+    - Adapters: modules/adapters.md
+    - Core Calculations: modules/core_calculations.md
+    - NEB Pairing & Analysis: modules/neb.md
+    - Uncertainty & Selection: modules/uncertainty_selection.md
+    - Labelling & Clustering: modules/labelling_clustering.md
+    - Data I/O & Utilities: modules/data_io.md
+    - GraphFlow Workflows: modules/graphflow.md
 
 repo_url: https://github.com/Vespertili0/mlipflow
+repo_name: Vespertili0/mlipflow
 edit_uri: blob/main/docs/
 
 theme:
+  name: material
   features:
     - content.action.edit
     - content.code.copy
@@ -29,10 +40,21 @@ theme:
     - search.share
     - header.autohide
     - toc.follow
-  name: material
   palette:
-    primary: orange
-    scheme: slate
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: orange
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
 
 markdown_extensions:
   - abbr
@@ -61,26 +83,29 @@ markdown_extensions:
   - pymdownx.smartsymbols
   - pymdownx.superfences:
       custom_fences:
-        - class: mermaid
-          format: !!python/name:pymdownx.superfences.fence_code_format ""
-          name: mermaid
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.tasklist:
       custom_checkbox: true
   - pymdownx.tilde
 
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
 plugins:
   - search:
       separator: '[\s\-,:!=\[\]()"`/]+|\.(?!\d)|&[lg]t;|(?!\b)(?=[A-Z][a-z])'
   - autorefs
-  - social
-  - offline
   - mkdocstrings:
       default_handler: python
       handlers:
         python:
-          import:
+          paths: [.]
+          inventories:
             - https://docs.python.org/3/objects.inv
             - https://numpy.org/doc/stable/objects.inv
           options:
@@ -93,3 +118,6 @@ plugins:
             show_signature_annotations: true
             signature_crossrefs: true
             show_if_no_docstring: true
+            heading_level: 3
+            show_root_heading: true
+            show_source: true

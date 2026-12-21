@@ -1,0 +1,3 @@
+# adapters
+
+Documentation stub.
