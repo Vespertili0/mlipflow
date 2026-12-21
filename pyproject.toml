@@ -26,6 +26,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "wfl @ git+https://github.com/libAtoms/workflow",
+    "torch<=2.15.0",
     "mace-torch",
     "quippy-ase",
     "torch-dftd",
