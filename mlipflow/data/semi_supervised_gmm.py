@@ -27,45 +27,24 @@ logger = logging.getLogger(__name__)
 
 
 class GMMLabelChecker:
-    """
-    Iterative semi-supervised labelling pipeline using MACE descriptors and a
-    fixed-K Gaussian Mixture Model.
+    """Iterative semi-supervised labelling pipeline using MACE descriptors and a fixed-K GMM.
 
     Pipeline Overview
     -----------------
-    1. Initial Fit: Fit PCA and TorchGMM on the labelled configset (K = number of unique species).
+    1. Initial Fit: Fit PCA and ``TorchGMM`` on the labelled configset
+       (K = number of unique species).
     2. First-Pass Labelling: Score pool configurations in the initial PCA space.
-    3. High-Certainty Filter: Retain pool configs with structure-level certainty > high_certainty.
+    3. High-Certainty Filter: Retain pool configs with structure-level certainty > ``high_certainty``.
     4. Refit: Refit PCA and GMM on the combined dataset (original + high-certainty pool).
-    5. Final Validation: Re-score all pool configs and retain those above final_certainty.
+    5. Final Validation: Re-score all pool configs and retain those above ``final_certainty``.
 
     Design Notes
     ------------
-    - K is fixed to the number of unique `atoms.info['species']` labels in the train set.
-    - BIC optimisation is omitted to preserve the component ↔ species mapping.
+    - K is fixed to the number of unique ``atoms.info['species']`` labels in the train set.
+    - BIC optimisation is omitted to preserve the component to species mapping.
     - The PCA is fully refit in Step 4 because labels are re-predicted from scratch.
-    - Certainty is calculated using log-sum-exp-stable posteriors via evaluate_structure_cluster_probability.
-
-    Parameters
-    ----------
-    train_file : str or list of str
-        Filepath(s) to labelled reference configurations; must carry ``atoms.info['species']``.
-    pool_file : str or list of str
-        Filepath(s) to unlabelled configurations to be scored and labelled.
-    mlip_strategy : MACEModel
-        The `MACEModel` defining the strategy and paths for calculation.
-    atom_indices: Optional slice, list, or array to filter atoms
-                  (e.g., slice(48, None) for atoms[48:]).
-    device : str
-        Torch device ('cpu' or 'cuda').
-    high_certainty : float
-        Min certainty threshold for Step 3 filter (default 0.9).
-    final_certainty : float
-        Min certainty threshold for Step 5 exclusion (default 0.8).
-    pca_threshold : float
-        Cumulative variance captured by PCA (default 0.95).
-    gmm_iters : int
-        EM iterations per GMM fit (default 100).
+    - Certainty is calculated using log-sum-exp-stable posteriors via
+      ``evaluate_structure_cluster_probability``.
     """
 
     def __init__(
@@ -80,6 +59,29 @@ class GMMLabelChecker:
         pca_threshold: float = 0.98,
         gmm_iters: int = 100,
     ):
+        """Initialise the ``GMMLabelChecker``.
+
+        Parameters
+        ----------
+        train_file : str or list of str
+            Filepath(s) to labelled reference configurations carrying ``atoms.info['species']``.
+        pool_file : str or list of str
+            Filepath(s) to unlabelled configurations to be scored and labelled.
+        mlip_strategy : MACEModel
+            ``MACEModel`` defining the strategy and paths for descriptor calculation.
+        atom_indices : slice, list of int, np.ndarray, or None, optional
+            Optional selector filtering atoms (e.g. ``slice(48, None)`` for ``atoms[48:]``).
+        device : str, default="cpu"
+            Torch device (``"cpu"`` or ``"cuda"``).
+        high_certainty : float, default=0.99
+            Minimum certainty threshold for the Step 3 filter.
+        final_certainty : float, default=0.95
+            Minimum certainty threshold for the Step 5 final relabelling split.
+        pca_threshold : float, default=0.98
+            Cumulative variance ratio captured by PCA.
+        gmm_iters : int, default=100
+            EM iterations per GMM fit.
+        """
         self.train_configs = list(ConfigSet(train_file))
         self.pool_configs = list(ConfigSet(pool_file))
         self.mlip_strategy = mlip_strategy
@@ -201,11 +203,12 @@ class GMMLabelChecker:
         )
 
     def _map_components_to_species(self) -> dict:
-        """
-        Maps GMM components to species labels by evaluating training configurations.
+        """Map GMM components to species labels using training configurations.
 
-        Returns:
-            dict: Mapping from component index (int) to species label (str).
+        Returns
+        -------
+        dict
+            Mapping from component index (``int``) to species label (``str``).
         """
         logger.info("Mapping GMM components to species labels...")
 
@@ -263,13 +266,12 @@ class GMMLabelChecker:
         return comp_to_species
 
     def _step5_relabel(self) -> tuple[list[Atoms], list[Atoms], torch.Tensor]:
-        """
-        Step 5 - Relabel
-        Project all pool configs into the new PCA space, re-predict labels,
-        and split into certain (relabeled) and uncertain (labelled as "unknown") configs.
+        """Project pool configs into the refit PCA space and assign final labels.
 
-        Returns:
-            Tuple of (certain_configs, uncertain_configs, final_certainty_scores).
+        Returns
+        -------
+        tuple[list[ase.Atoms], list[ase.Atoms], torch.Tensor]
+            Tuple of ``(certain_configs, uncertain_configs, final_certainty_scores)``.
         """
         logger.info(f"=== Step 5: Relabel (threshold={self.final_certainty}) ===")
 
@@ -335,14 +337,16 @@ class GMMLabelChecker:
         return certain_configs, uncertain_configs, pool_certainty_1
 
     def run(self) -> tuple[list[Atoms], list[Atoms], torch.Tensor]:
-        """
-        Execute the full semi-supervised refinement pipeline.
+        """Execute the full semi-supervised refinement pipeline.
 
-        Returns:
+        Returns
+        -------
+        tuple[list[ase.Atoms], list[ase.Atoms], torch.Tensor]
             Tuple ``(certain_configs, uncertain_configs, certainty_scores)`` where:
-            - ``certain_configs`` is the list of high-certainty pool Atoms objects,
-              re-labelled with GMM-predicted species.
-            - ``uncertain_configs`` is the list of low-certainty pool Atoms objects,
+
+            - ``certain_configs`` is the list of high-certainty pool ``Atoms`` objects,
+              relabelled with GMM-predicted species.
+            - ``uncertain_configs`` is the list of low-certainty pool ``Atoms`` objects,
               labelled with ``species='unknown'``.
             - ``certainty_scores`` is a 1-D tensor of final certainty values for all pool configs.
         """

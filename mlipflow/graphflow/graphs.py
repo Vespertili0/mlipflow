@@ -31,8 +31,14 @@ logger = logging.getLogger(__name__)
 
 
 def execute_dft_single_point_block():
-    """
-    Workflow to prepare, run, postprocess DFT single-point calculations.
+    """Compile the DFT single-point calculation and train/test splitting subgraph.
+
+    Node sequence: ``dft_sp`` -> ``assess&select``.
+
+    Returns
+    -------
+    langgraph.graph.state.CompiledStateGraph
+        Compiled LangGraph subgraph operating on ``EnsembleState``.
     """
     logger.info("...Executing DFT single-point block...")
     graph = StateGraph(EnsembleState)
@@ -48,8 +54,14 @@ def execute_dft_single_point_block():
 
 
 def execute_mlip_training_block():
-    """
-    Workflow to prepare, run, calibrate, and check convergence of MLIP training.
+    """Compile the MLIP fitting, LLPR calibration, and convergence-check subgraph.
+
+    Node sequence: ``train_mace`` -> ``calibrate_llpr`` -> ``check_convergence``.
+
+    Returns
+    -------
+    langgraph.graph.state.CompiledStateGraph
+        Compiled LangGraph subgraph operating on ``EnsembleState``.
     """
     logger.info("...Executing MLIP training block...")
     graph = StateGraph(EnsembleState)
@@ -67,10 +79,18 @@ def execute_mlip_training_block():
 
 
 def execute_initial_basin_pathsampling_md_block():
-    """
-    Workflow for initial MD of Basins and NEB-pathways:
-    Apply constraints -> Generate Structures (Basin-MD & path-sampling MD) -> Single Point.
-    Constraints are applied in-memory and passed to generation immediately.
+    """Compile the iteration-0 basin MD, optimisation, collapse, path-MD, and FPS subgraph.
+
+    Constraints are applied in-memory and forwarded directly to generation.
+    Node sequence: ``apply_and_run_basin`` -> ``check_md_config_labels`` ->
+    ``switch_to_opt`` -> ``run_optimisation`` -> ``check_opt_config_labels`` ->
+    ``basin_collapse`` -> ``switch_to_pathmd`` -> ``gen_and_run_neb`` ->
+    ``merge_configs`` -> ``mlip_sp`` -> ``select_configs``.
+
+    Returns
+    -------
+    langgraph.graph.state.CompiledStateGraph
+        Compiled LangGraph subgraph operating on ``EnsembleState``.
     """
     logger.info("...Executing initial basin pathsampling MD block...")
 
@@ -104,9 +124,17 @@ def execute_initial_basin_pathsampling_md_block():
 
 
 def execute_opt_neb_combination_block():
-    """
-    Workflow for Opt-NEB Combination.
-    Perturbs active atoms via rattle, relaxes via OPT, runs NEB, and selects by uncertainty.
+    """Compile the iteration >= 1 rattle, OPT, collapse, CI-NEB, and LLPR UQ subgraph.
+
+    Node sequence: ``validate_llpr`` -> ``rattle_perturb`` ->
+    ``run_optimisation`` -> ``check_config_labels`` -> ``basin_collapse`` ->
+    ``switch_to_neb`` -> ``gen_and_run_neb`` -> ``merge_configs`` ->
+    ``mlip_sp`` -> ``select_configs``.
+
+    Returns
+    -------
+    langgraph.graph.state.CompiledStateGraph
+        Compiled LangGraph subgraph operating on ``EnsembleState``.
     """
     logger.info("...Executing opt-neb combination block...")
     graph = StateGraph(EnsembleState)

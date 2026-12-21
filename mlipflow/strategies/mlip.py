@@ -29,21 +29,25 @@ logger = logging.getLogger(__name__)
 
 # Base Strategy class for MLIP approach
 class MLIPStrategy(ABC):
-    """
-    Base class for MLIP strategy classes. It defines the interface for MLIPs implemented in the MLIPFlow package.
+    """Base class for MLIP strategy classes in ``mlipflow``.
 
-    Attributes:
-        mlip_name (str): Name of the MLIP.
-        run_mode (str): Run mode ('local' or 'remote').
+    Attributes
+    ----------
+    mlip_name : str
+        Name of the MLIP.
+    run_mode : str
+        Run mode (``"local"`` or ``"remote"``).
     """
 
     def __init__(self, mlip_name: str, run_mode: str) -> None:
-        """
-        Initialise the MLIPStrategy.
+        """Initialise the ``MLIPStrategy``.
 
-        Args:
-            mlip_name (str): Name of the MLIP.
-            run_mode (str): Run mode. Must be 'local' or 'remote'.
+        Parameters
+        ----------
+        mlip_name : str
+            Name of the MLIP.
+        run_mode : str
+            Run mode. Must be ``"local"`` or ``"remote"``.
         """
         assert run_mode in ["local", "remote"], 'run_mode is "local" or "remote"'
         self.run_mode = run_mode
@@ -62,42 +66,47 @@ class MLIPStrategy(ABC):
 
     @abstractmethod
     def get_calculator(self, job_name: str) -> tuple:
-        """
-        Get the calculator object.
+        """Return the calculator configuration tuple.
 
-        Args:
-            job_name (str): Name of the job.
+        Parameters
+        ----------
+        job_name : str
+            Name of the job.
 
-        Returns:
-            tuple: Calculator configuration.
+        Returns
+        -------
+        tuple
+            Calculator configuration tuple ``(cls, args, kwargs)``.
         """
 
     @abstractmethod
     def fit_new_model(self, in_file: str, model_name: str, run_dir: str) -> None:
-        """
-        Fit a new model.
+        """Fit a new MLIP model.
 
-        Args:
-            in_file (str): Input file path.
-            model_name (str): Name of the model.
-            run_dir (str): Run directory.
+        Parameters
+        ----------
+        in_file : str
+            Input file path.
+        model_name : str
+            Name of the model.
+        run_dir : str
+            Run directory.
         """
 
 
 # MACE strategy class
 class MACEModel(MLIPStrategy):
-    """
-    MACE strategy class for MLIPFlow. It defines the interface for MACE implemented in the MLIPFlow package.
+    """MACE strategy class defining the MACE interface for ``mlipflow``.
 
     Attributes
     ----------
     model_file : str
         File name of the MACE model.
     uq_file : str or None
-        File name of the serialized LLPR uncertainty artifact associated with this model.
+        File name of the serialised LLPR uncertainty artefact associated with this model.
     run_mode : str
-        'local' or 'remote'. If 'local', the MACE model is run locally in current job.
-        If 'remote', the MACE model is submitted to run via wfl-RemoteInfo object.
+        ``"local"`` or ``"remote"``. If ``"local"``, the MACE model runs in the
+        current job; if ``"remote"``, it is submitted via a ``wfl`` ``RemoteInfo`` object.
     """
 
     def __init__(
@@ -107,18 +116,18 @@ class MACEModel(MLIPStrategy):
         run_mode: str = "remote",
         uq_file: str | None = None,
     ) -> None:
-        """Initialise the MACEModel.
+        """Initialise the ``MACEModel``.
 
         Parameters
         ----------
         mlip_name : str
             Name of the MLIP.
         mace_config : str or None, optional
-            Path to MACE configuration file. Defaults to None.
+            Path to MACE configuration file. Defaults to ``None``.
         run_mode : str, optional
-            Run mode ('local' or 'remote'). Defaults to 'remote'.
+            Run mode (``"local"`` or ``"remote"``). Defaults to ``"remote"``.
         uq_file : str or None, optional
-            Path to the serialized UQ artifact. Defaults to ``f"{mlip_name}_llpr.pt"``.
+            Path to the serialised UQ artefact. Defaults to ``f"{mlip_name}_llpr.pt"``.
         """
         super().__init__(run_mode=run_mode, mlip_name=mlip_name)
         self.mlip_prefix = "MACE_"
@@ -132,20 +141,34 @@ class MACEModel(MLIPStrategy):
     def active_prefix(
         self, dispersion: bool = True, record_raw_mace: bool = True
     ) -> str:
-        """Return the effective output prefix for the active PES (``MACED3_`` or ``MACE_``)."""
+        """Return the effective output prefix for the active PES.
+
+        Parameters
+        ----------
+        dispersion : bool, default=True
+            Whether DFT-D3 dispersion is enabled.
+        record_raw_mace : bool, default=True
+            Whether raw dispersion-free ``MACE_*`` properties are recorded alongside
+            dispersion-corrected ``MACED3_*`` properties.
+
+        Returns
+        -------
+        str
+            ``"MACED3_"`` when both flags are ``True``, otherwise ``"MACE_"``.
+        """
         if dispersion and record_raw_mace:
             return self.d3_prefix
         return self.mlip_prefix
 
     def set_model_name(self, mlip_name: str, uq_file: str | None = None) -> None:
-        """Update model name and synchronize ``model_file`` and ``uq_file``.
+        """Update model name and synchronise ``model_file`` and ``uq_file``.
 
         Parameters
         ----------
         mlip_name : str
             New model name identifier (e.g. ``"model_v1"``).
         uq_file : str or None, optional
-            Explicit UQ artifact path. If ``None``, defaults to ``f"{mlip_name}_llpr.pt"``.
+            Explicit UQ artefact path. If ``None``, defaults to ``f"{mlip_name}_llpr.pt"``.
         """
         self.mlip_name = mlip_name
         self.model_file = f"{mlip_name}.model"
@@ -172,10 +195,10 @@ class MACEModel(MLIPStrategy):
         """Return a pickle-safe calculator recipe ``(cls, args, kwargs)``.
 
         Creates ``self.remote_info`` when ``self.run_mode == "remote"``. Uses
-        :class:`MACELLPRCalculator` with resolved absolute paths whenever inline
-        LLPR UQ is active (``compute_uq=True`` and a non-empty ``.pt`` artifact
-        exists) or ``dispersion=True`` (avoiding unpicklable live
-        ``SumCalculator`` objects in remote ``expyre`` workers).
+        [`MACELLPRCalculator`][mlipflow.adapters.wflio.MACELLPRCalculator] with resolved
+        absolute paths whenever inline LLPR UQ is active (``compute_uq=True`` and a
+        non-empty ``.pt`` artefact exists) or ``dispersion=True`` (avoiding unpicklable
+        live ``SumCalculator`` objects in remote ``expyre`` workers).
 
         Parameters
         ----------
@@ -196,20 +219,20 @@ class MACEModel(MLIPStrategy):
         max_mem_tot : str, default="12GB"
             Total memory requested for remote jobs.
         uq_file : str or Path or None, optional
-            Explicit path to a serialized ``PerElementLLPR`` ``.pt`` artifact.
+            Explicit path to a serialised ``PerElementLLPR`` ``.pt`` artefact.
             Defaults to ``self.uq_file``.
         atom_indices : slice or Sequence of int or np.ndarray, optional
             Optional active atom indices for inline LLPR scoring.
         exclude_fixed : bool, default=True
-            If True, excludes ASE ``FixAtoms`` constrained atoms from LLPR scoring.
+            If ``True``, excludes ASE ``FixAtoms`` constrained atoms from LLPR scoring.
         compute_uq : bool, default=True
-            If True (and a valid ``.pt`` exists), enable inline LLPR UQ evaluation.
+            If ``True`` (and a valid ``.pt`` exists), enable inline LLPR UQ evaluation.
         primary_delta : float, default=0.50
             Miscoverage level for ``MACE_atom_uq`` / ``MACE_max_uq``.
         p90_delta : float or None, default=0.10
             Optional secondary miscoverage level for ``MACE_max_uq_p90``.
         record_raw_mace : bool, default=True
-            If True and ``dispersion=True``, record dispersion-free ``MACE_*``
+            If ``True`` and ``dispersion=True``, record dispersion-free ``MACE_*``
             alongside dispersion-corrected ``MACED3_*`` in a single pass.
 
         Returns
@@ -316,20 +339,24 @@ class MACEModel(MLIPStrategy):
         n_cores: int = 64,
         max_time: str = "10:00:00",
     ) -> None:
-        """
-        Run the wfl.fit.mace.fit function.
+        """Run ``wfl.fit.mace.fit`` to train or refine a MACE model.
 
-        Args:
-            in_file (str): Path to file containing the input configs for the MACE fit.
-            test_configs (str): Path to file containing the test configs.
-            ref_property_prefix (str): Prefix for reference properties. Defaults to 'DFT_'.
-            seed (int): Random seed. Defaults to 123.
-            restart (bool): Whether to restart from latest. Defaults to False.
-            n_cores (int): Number of cores. Defaults to 64.
-            max_time (str): Maximum time for job. Defaults to '10:00:00'.
-
-        Returns:
-            None: The selected files are written in the defined directory.
+        Parameters
+        ----------
+        in_file : str
+            Path to file containing the input configurations for the MACE fit.
+        test_configs : str
+            Path to file containing the held-out test configurations.
+        ref_property_prefix : str, default="DFT_"
+            Prefix for reference energy and force properties.
+        seed : int, default=123
+            Random seed forwarded to MACE training.
+        restart : bool, default=False
+            Whether to restart from the latest checkpoint.
+        n_cores : int, default=64
+            Number of CPU cores requested for the remote training job.
+        max_time : str, default="10:00:00"
+            Maximum walltime for the remote training job.
         """
         # load MACE fitting parameters from JSON file
         with Path(self.mace_config).open() as param_json:
@@ -359,23 +386,26 @@ class MACEModel(MLIPStrategy):
 
 # GAP strategy class
 class GAPModel(MLIPStrategy):
-    """
-    GAP strategy class for MLIPFlow. It defines the interface for GAP implemented in the MLIPFlow package.
+    """GAP strategy class defining the GAP interface for ``mlipflow``.
 
-    Attributes:
-        mlip_file (str): file name of the GAP model.
-        run_mode (str): 'local' or 'remote'. If 'local', the GAP model is run locally in current job.
-                        If 'remote', the GAP model is submitted to run via wfl-RemoteInfo object.
-
+    Attributes
+    ----------
+    mlip_file : str
+        File name of the GAP model.
+    run_mode : str
+        ``"local"`` or ``"remote"``. If ``"local"``, the GAP model runs in the
+        current job; if ``"remote"``, it is submitted via a ``wfl`` ``RemoteInfo`` object.
     """
 
     def __init__(self, mlip_file: str, run_mode: str = "remote") -> None:
-        """
-        Initialise the GAPModel.
+        """Initialise the ``GAPModel``.
 
-        Args:
-            mlip_file (str): File name of the GAP model.
-            run_mode (str): Run mode ('local' or 'remote'). Defaults to 'remote'.
+        Parameters
+        ----------
+        mlip_file : str
+            File name of the GAP model.
+        run_mode : str, default="remote"
+            Run mode (``"local"`` or ``"remote"``).
         """
         super().__init__(run_mode=run_mode, mlip_name=mlip_file)
         self.mlip_file = mlip_file
@@ -411,14 +441,17 @@ class GAPModel(MLIPStrategy):
         }
 
     def get_calculator(self, job_name: str) -> tuple:
-        """
-        Get the calculator object.
+        """Return the GAP calculator configuration tuple.
 
-        Args:
-            job_name (str): Name of the job.
+        Parameters
+        ----------
+        job_name : str
+            Name of the job.
 
-        Returns:
-            tuple: Calculator configuration.
+        Returns
+        -------
+        tuple
+            Calculator configuration tuple ``(cls, args, kwargs)``.
         """
         if self.run_mode == "local":
             calculator = (
@@ -451,16 +484,16 @@ class GAPModel(MLIPStrategy):
         return calculator
 
     def fit_new_model(self, in_file: str, model_name: str, run_dir: str) -> None:
-        """
-        Run the wfl.fit.gap_multistage fit function.
+        """Run ``wfl.fit.gap.multistage.fit`` to train a GAP model.
 
-        Args:
-            in_file (str): Path to file containing the input configs for the GAP fit.
-            model_name (str): File name of written GAP.
-            run_dir (str): Name of the directory in which the GAP files will be written.
-
-        Returns:
-            None: The selected configs are written in the out_file.
+        Parameters
+        ----------
+        in_file : str
+            Path to file containing the input configurations for the GAP fit.
+        model_name : str
+            File name of the written GAP model.
+        run_dir : str
+            Name of the directory in which the GAP files will be written.
         """
         in_config = ConfigSet(in_file)
 
@@ -475,14 +508,17 @@ class GAPModel(MLIPStrategy):
         return
 
     def _get_multistage_params(self, stage_list: list[str] | None = None) -> dict:
-        """
-        Get the multistage GAP parameters.
+        """Build multistage GAP fitting parameters.
 
-        Args:
-            stage_list (list[str]): List of stages to include. Defaults to ['2B', 'SOAP'].
+        Parameters
+        ----------
+        stage_list : list of str or None, optional
+            List of descriptor stages to include. Defaults to ``["2B", "SOAP"]``.
 
-        Returns:
-            dict: Multistage parameters dictionary.
+        Returns
+        -------
+        dict
+            Multistage parameters dictionary with ``"stages"`` and ``"gap_params"``.
         """
         # default settings for Two-Body
         if stage_list is None:

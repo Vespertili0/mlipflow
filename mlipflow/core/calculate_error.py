@@ -10,20 +10,21 @@ from wfl.utils.configs import atomization_energy
 def calculate_mlip_error(
     in_configs, out_file, calc_property_prefix, ref_property_prefix="DFT_", fig_dir="."
 ) -> dict:
-    """
-    Calculate and plot the error of MLIP predictions against reference DFT values.
+    """Calculate and plot the error of MLIP predictions against reference DFT values.
+
     Parameters
     ----------
-    in_configs:    list or str
+    in_configs : list or str
         List of configuration file paths or a single file path containing configurations.
-    out_file:      str
+    out_file : str
         Output file path to save the configurations with calculated properties.
-    calc_property_prefix: str
-        Prefix for the calculated properties (e.g., 'MLIP_').
-    ref_property_prefix:  str, optional
-        Prefix for the reference properties (default is 'DFT_').
-    fig_dir:       str, optional
-        Directory to save the error plots (default is current directory).
+    calc_property_prefix : str
+        Prefix for the calculated properties (e.g. ``"MLIP_"``).
+    ref_property_prefix : str, default="DFT_"
+        Prefix for the reference properties.
+    fig_dir : str, default="."
+        Directory to save the error plots.
+
     Returns
     -------
     dict

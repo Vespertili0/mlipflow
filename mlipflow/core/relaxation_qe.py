@@ -15,7 +15,29 @@ def run_qe_relaxation(
     dipole: bool = False,
     dftd3: bool = True,
 ) -> None:
-    """Run relaxation using QE directly."""
+    """Run a geometry relaxation directly with Quantum ESPRESSO.
+
+    Parameters
+    ----------
+    in_file : str
+        Path to the input configuration file.
+    out_file : str
+        Path to the output configuration file.
+    basic_params : str
+        Path to the Quantum ESPRESSO base parameters JSON file.
+    pseudopots : dict
+        Mapping of element symbol to pseudopotential filename.
+    pseudo_dir : str
+        Directory containing pseudopotential files.
+    ecut_eV : int, default=450
+        Plane-wave energy cutoff in eV.
+    kpts : tuple, default=(3, 3, 1)
+        Monkhorst-Pack k-point grid.
+    dipole : bool, default=False
+        Whether to enable dipole correction.
+    dftd3 : bool, default=True
+        Whether to enable DFT-D3 dispersion correction.
+    """
     dft = QECalculator(
         basic_params=basic_params, pseudopots=pseudopots, pseudo_dir=pseudo_dir
     )

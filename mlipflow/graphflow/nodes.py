@@ -64,85 +64,74 @@ logger = logging.getLogger(__name__)
 
 
 class EnsembleState(TypedDict):
-    """
-    State dictionary for the DFT-MACE fitting workflow
-    Attributes:
-        configs (list[str]): List of configuration file paths
-        outfile (NotRequired[list[str]]): Optional output file paths
-        qchem_strategy (QChemStrategy): Quantum chemistry calculation strategy
-        mlip_strategy (MLIPStrategy): MLIP fitting strategy
-        structure_gen_strategy (NotRequired[StructureGenStrategy]): Strategy for structure generation (MD/OPT)
-        calculation_kwargs (NotRequired[dict[str, Any]]): Dictionary containing parameters for various calculation steps.
-            Expected keys:
-            - 'dft_scf': kwargs for DFT single point calculations (e.g. kpts, ecut_eV)
-            - 'dft_split': kwargs for DFT train/test splitting in assess_n_select
-                - 'split_mode': 'stratified_random' (default) or 'random'
-                - 'test_fraction': held-out test fraction in (0, 1) (default: 0.2)
-                - 'seed': deterministic RNG seed (default: 42)
-                - 'stratify_key': atoms.info key for stratification (default: 'species')
-            - 'thermal_perturb': kwargs for rattle perturbation before OPTGen
-                - 'sigma': Gaussian coordinate displacement std in Angstrom (default: 0.15)
-                - 'seed': deterministic RNG seed offset by iteration (default: 42)
-                - 'constraints': optional ASE constraints (falls back to initial_sampling.basin_constraints)
-                - 'atom_indices': optional slice/sequence restricting active rattled atoms
-            - 'mlip_sp': kwargs for MLIP single point calculations (e.g. dispersion, compute_uq;
-                for MACEModel, inherits atom_indices/exclude_fixed/device/primary_delta from
-                uncertainty_selection and uq_file from state when not overridden)
-            - 'mlip_gen': kwargs for MLIP structure generation (e.g. dispersion, compute_uq;
-                for MACEModel, defaults compute_uq=False for OPTGen/NEBGen and True for MDGen,
-                inheriting uq_file and uncertainty_selection settings when compute_uq=True)
-            - 'initial_sampling': kwargs for initial sampling nodes
-                - 'basin_constraints': list of constraints for basin sampling, e.g. FixAtoms
-                - 'basin__mlip_gen': kwargs for basin MLIP structure generation (e.g. dispersion)
-                - 'basin__structure_gen_params': kwargs for MD structure generation (e.g. rxn_constraints_dict, n_images)
-                - 'neb_config': dict of neb configuration parameters
-                - 'neb__mlip_gen': kwargs for neb MLIP MD generation (e.g. dispersion)
-                - 'neb__structure_gen_params': kwargs for MD generation (e.g. rxn_constraints_dict, n_images)
-            - 'fps_selection': kwargs for configuration selection
-                - 'descriptor_key': key for descriptor storage (e.g. 'SOAP')
-                - 'descriptor_string': descriptor string for quippy
-                - 'info_field': info field for histogram selection
-                - 'n_optimal': optimal number of configs (optional)
-                - 'n_max': max configs for optimal N search (optional)
-            - 'llpr_calibration': kwargs for post-fit PerElementLLPR calibration
-                - 'dispersion': whether to evaluate MACE with D3 dispersion during calibration
-                  (default: dft_scf.dftd3 or False, matching dispersion-free DFT)
-                - 'dtype': calculator dtype (default: mlip_sp.dtype or 'float32')
-                - 'device': PyTorch device (default: uncertainty_selection.device, else 'cuda' if available else 'cpu')
-                - 'atom_indices': optional active atom indices (default: uncertainty_selection.atom_indices or None)
-                - 'exclude_fixed': exclude FixAtoms constraints (default: uncertainty_selection.exclude_fixed or True)
-                - 'invariants_only': use invariant MACE descriptors (default: True)
-                - 'lambda_reg': initial ridge regularization (default: 1e-4)
-                - 'deltas': calibration miscoverage levels (default: (0.50, 0.20, 0.10))
-                - 'default_delta': default scoring miscoverage level (default: 0.20)
-                - 'tune_lambdas': lambda sweep grid or None (default: DEFAULT_LAMBDA_GRID)
-                - 'ref_forces_key': reference DFT force array key (default: 'DFT_forces')
-            - 'uncertainty_selection': kwargs for Sequential Batch LLPR selection
-                - 'force_tol_eVA': physical worst-atom error threshold in eV/A (default: 0.10)
-                - 'min_select_count': optional greedy top-K fallback count when n_passing == 0 (default: 0)
-                - 'max_select_count': optional maximum number of structures to select when n_passing > 0 (default: None)
-                - 'atom_indices': optional active atom indices (default: None)
-                - 'exclude_fixed': exclude FixAtoms constraints (default: True)
-                - 'delta': miscoverage level for calibrated selection bounds (default: 0.50)
-                - 'device': PyTorch device (default: 'cuda' if available else 'cpu')
-                - 'dtype': MACECalculator dtype (default: 'float32')
-                - 'element_error_target': target element error gating fallback (default: force_tol_eVA)
-                - 'element_error_metric': metric key ('mae', 'p90', 'max_err') (default: 'p90')
-                - 'use_inline_uq': use pre-populated MACE_max_uq for pre-filtering
-                  (default: True in workflow node; False in standalone select_by_uncertainty)
-            - 'convergence': kwargs for element-wise convergence stopping gate
-                - 'max_element_mae': float or dict[int | str, float] max MAE in eV/A (default: None)
-                - 'max_element_p90': float or dict[int | str, float] max p90 error in eV/A (default: None)
-                - 'max_element_max_err': float or dict[int | str, float] max worst error in eV/A (default: None)
-                - 'require_zero_candidates': require selected_count == 0 (default: False)
-            - 'neb_analysis': kwargs for NEB trajectory analysis
-                - 'prefixes': method prefixes for energy/force keys (default: ("MACE", "DFT"))
-                - 'n_frames': frames per NEB pathway (default: None -> single pathway)
-                - 'dpi': figure resolution (default: 150)
-                - 'fmt': output format, e.g. "png", "pdf", "svg" (default: "png")
-                - 'show_uq': overlay per-image LLPR uncertainty when present (default: True)
-                - 'force_tol_eVA': optional horizontal tolerance line on MEP UQ panel
-                  (falls back to uncertainty_selection.force_tol_eVA)
+    """State dictionary passed between LangGraph workflow nodes.
+
+    Attributes
+    ----------
+    configs : list[str]
+        List of active configuration file paths.
+    outfile : list[str], optional
+        Optional secondary output file paths (e.g. held-out ``dft_test`` split).
+    iteration : int, optional
+        Current active-learning iteration index.
+    step_counter : int, optional
+        Monotonically increasing step counter used for deterministic filenames.
+    qchem_strategy : QChemStrategy, optional
+        Quantum chemistry calculation strategy (e.g. ``QECalculator`` or ``EMTCalc``).
+    mlip_strategy : MLIPStrategy, optional
+        MLIP fitting and inference strategy (e.g. ``MACEModel`` or ``GAPModel``).
+    structure_gen_strategy : StructureGenStrategy, optional
+        Active structure generation strategy (``MDGen``, ``OPTGen``, or ``NEBGen``).
+    calculation_kwargs : dict[str, Any], optional
+        Nested parameter mapping for workflow stages:
+
+        - ``"dft_scf"``: kwargs for DFT single-point calculations (``kpts``, ``ecut_eV``, etc.).
+        - ``"dft_split"``: kwargs for unbiased train/test splitting in ``assess_n_select``
+          (``split_mode``, ``test_fraction``, ``seed``, ``stratify_key``).
+        - ``"thermal_perturb"``: kwargs for active-atom rattle before ``OPTGen``
+          (``sigma``, ``seed``, ``constraints``, ``atom_indices``).
+        - ``"mlip_sp"`` / ``"mlip_gen"``: kwargs for MLIP single-point and generation calls
+          (``dispersion``, ``compute_uq``, ``dtype``, ``device``, etc.).
+        - ``"initial_sampling"``: kwargs for iteration-0 basin MD and path-sampling MD
+          (``basin_constraints``, ``basin__mlip_gen``, ``basin__structure_gen_params``,
+          ``neb_config``, ``neb__mlip_gen``, ``neb__structure_gen_params``).
+        - ``"fps_selection"``: kwargs for iteration-0 two-stage FPS selection
+          (``descriptor_key``, ``descriptor_string``, ``info_field``, ``n_optimal``, ``n_max``).
+        - ``"llpr_calibration"``: kwargs for post-fit ``PerElementLLPR`` calibration
+          (``dispersion``, ``dtype``, ``device``, ``atom_indices``, ``exclude_fixed``,
+          ``invariants_only``, ``lambda_reg``, ``deltas``, ``default_delta``,
+          ``tune_lambdas``, ``ref_forces_key``).
+        - ``"uncertainty_selection"``: kwargs for Sequential Batch LLPR selection
+          (``force_tol_eVA``, ``min_select_count``, ``max_select_count``,
+          ``atom_indices``, ``exclude_fixed``, ``delta``, ``device``, ``dtype``,
+          ``element_error_target``, ``element_error_metric``, ``use_inline_uq``).
+        - ``"convergence"``: kwargs for element-wise convergence stopping gate
+          (``max_element_mae``, ``max_element_p90``, ``max_element_max_err``,
+          ``require_zero_candidates``).
+        - ``"neb_analysis"``: kwargs for NEB trajectory analysis
+          (``prefixes``, ``n_frames``, ``dpi``, ``fmt``, ``show_uq``, ``force_tol_eVA``).
+    original_configs : list[str], optional
+        Input configuration paths retained before NEB generation for merging.
+    pre_collapsed_configs : list[str], optional
+        Configuration paths captured prior to ReMATCH basin collapse.
+    unknown_configs : list[str], optional
+        Paths to configurations labelled ``"unknown"`` bypass-routed into merging.
+    last_training_configs : list[str], optional
+        Training configuration paths used for the latest MLIP fit and LLPR calibration.
+    last_test_configs : list[str], optional
+        Held-out test configuration paths used for the latest LLPR calibration.
+    model_file : str, optional
+        Path to the most recently trained MLIP model file.
+    uq_file : str, optional
+        Path to the calibrated ``PerElementLLPR`` ``.pt`` artefact.
+    element_metrics : dict[int, dict[str, Any]], optional
+        Per-element force-error diagnostics keyed by atomic number ``Z``.
+    selected_count : int, optional
+        Number of candidate structures selected in the latest iteration.
+    converged : bool, optional
+        Whether the element-wise convergence gate passed.
+    convergence_report : dict[str, Any], optional
+        Structured report returned by ``evaluate_element_convergence``.
     """
 
     configs: list[str]
@@ -168,22 +157,34 @@ class EnsembleState(TypedDict):
 
 @dataclass
 class WorkflowError(Exception):
-    """Base exception for workflow errors"""
+    """Base exception raised for workflow-level failures.
+
+    Attributes
+    ----------
+    message : str
+        Human-readable error description.
+    state : EnsembleState or None, optional
+        Workflow state snapshot at the point of failure.
+    """
 
     message: str
     state: EnsembleState | None = None
 
 
 def _apply_static_constraints(at: Atoms, constraints: list[Any]) -> Atoms:
-    """
-    Applies a list of ASE constraints to the Atoms object.
+    """Apply a list of ASE constraints to an ``Atoms`` object.
 
     Parameters
     ----------
-    at : Atoms
+    at : ase.Atoms
         The atoms object to modify.
-    constraints : List[Any]
-        A list of ASE constraint objects (e.g., FixAtoms, FixBondLength).
+    constraints : list of Any
+        ASE constraint objects (e.g. ``FixAtoms``, ``FixBondLength``).
+
+    Returns
+    -------
+    ase.Atoms
+        Modified ``Atoms`` object.
     """
     if constraints:
         # We replace existing constraints to match the behavior of the original script
@@ -212,7 +213,23 @@ def _log_config_counts(configs: Any, msg: str = "") -> None:
 
 
 def merge_configs(state: EnsembleState) -> EnsembleState:
-    """Merge original and generated configurations."""
+    """Merge original (or pre-collapsed), generated, and bypass-routed unknown configs.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state pointing ``"configs"`` to the merged XYZ file.
+
+    Raises
+    ------
+    ValueError
+        If neither ``"original_configs"`` nor ``"pre_collapsed_configs"`` is set.
+    """
     logger.info("Merging original and generated configurations")
 
     if not state.get("original_configs") and not state.get("pre_collapsed_configs"):
@@ -258,7 +275,18 @@ def merge_configs(state: EnsembleState) -> EnsembleState:
 
 
 def switch_to_neb_generation(state: EnsembleState) -> EnsembleState:
-    """Switch from OPT to NEB generation."""
+    """Switch the active structure generation strategy from OPT to ``NEBGen``.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``structure_gen_strategy=NEBGen(...)``.
+    """
     logger.info("Switching from OPT to NEB generation")
 
     calc_kwargs = dict(state.get("calculation_kwargs", {}))
@@ -274,9 +302,17 @@ def switch_to_neb_generation(state: EnsembleState) -> EnsembleState:
 
 
 def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
-    """
-    Switch the active structure generation strategy back to MDGen
-    to handle downstream path-sampling MD.
+    """Switch the active structure generation strategy back to ``MDGen`` for path sampling.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``structure_gen_strategy=MDGen(...)``.
     """
     logger.info("Switching state strategy from OPT back to MD for path-sampling")
 
@@ -310,8 +346,17 @@ def switch_to_pathmd_generation(state: EnsembleState) -> EnsembleState:
 
 
 def switch_to_opt_generation(state: EnsembleState) -> EnsembleState:
-    """
-    Switch the active structure generation strategy from MDGen to OPTGen.
+    """Switch the active structure generation strategy from ``MDGen`` to ``OPTGen``.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``structure_gen_strategy=OPTGen(...)``.
     """
     logger.info("Switching state strategy from MD to OPT geometry optimization")
 
@@ -682,6 +727,20 @@ def run_mlip_sp(state: EnsembleState) -> EnsembleState:
 
 
 def assess_n_select(state: EnsembleState) -> EnsembleState:
+    """Split DFT-labelled configurations into unbiased training and held-out test sets.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"`` and optional
+        ``calculation_kwargs["dft_split"]``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``"configs"`` pointing to the train split and
+        ``"outfile"`` pointing to the held-out test split.
+    """
     main_suffix = "train"
     side_suffix = "test"
 
@@ -749,7 +808,23 @@ def _resolve_uq_file(state: EnsembleState) -> str | None:
 
 
 def validate_llpr_artefact(state: EnsembleState) -> EnsembleState:
-    """Validate that a non-empty calibrated LLPR ``.pt`` artefact exists before sampling."""
+    """Validate that a non-empty calibrated LLPR ``.pt`` artefact exists before sampling.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``"uq_file"`` set to the resolved artefact path.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the resolved ``uq_file`` is missing or empty.
+    """
     uq_file = _resolve_uq_file(state)
     uq_path = Path(uq_file) if uq_file is not None else None
     if uq_path is None or not uq_path.exists() or uq_path.stat().st_size == 0:
@@ -765,6 +840,20 @@ def validate_llpr_artefact(state: EnsembleState) -> EnsembleState:
 
 
 def run_mace_fit(state: EnsembleState) -> EnsembleState:
+    """Fit a new MACE model via ``state["mlip_strategy"].fit_new_model``.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing training ``"configs"`` and test ``"outfile"``
+        (or ``"last_test_configs"``).
+
+    Returns
+    -------
+    EnsembleState
+        Updated state recording ``last_training_configs``, ``last_test_configs``,
+        and ``model_file`` (when a non-empty model file exists on disk).
+    """
     configs = state["configs"]
     test_configs = state.get("outfile") or state.get("last_test_configs")
 
@@ -798,19 +887,35 @@ def run_mace_fit(state: EnsembleState) -> EnsembleState:
 
 
 def run_post_fit_calibration(state: EnsembleState) -> EnsembleState:
-    """Fit and calibrate PerElementLLPR on the newly trained MACE model.
+    """Fit and calibrate ``PerElementLLPR`` on the newly trained MACE model.
 
     Evaluates fresh forces of the newly fitted model ``v_k`` (optionally wrapped
-    with ``TorchDFTD3Calculator`` via ``SumCalculator`` when ``dispersion=True``)
+    with ``TorchDFTD3Calculator`` via ``MACELLPRCalculator`` when ``dispersion=True``)
     on accumulated ``test_configs`` (ignoring any stale ``MACE_forces`` arrays),
     persists ``{model_name}_v{iter}_llpr.pt``, logs per-element ``MAE`` / ``p90`` /
     ``MaxErr`` / ``Spearman``, and populates ``uq_file`` and ``element_metrics``
     in ``EnsembleState``.
 
     Skips gracefully without raising if ``run_mace_fit`` did not produce a valid
-    ``model_file`` (preserving ``route_mlip_training`` retry behavior), and fails
+    ``model_file`` (preserving ``route_mlip_training`` retry behaviour), and fails
     fast with ``ValueError`` if ``model_file`` exists but training or held-out
     test paths are missing.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state after model fitting.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``uq_file``, ``element_metrics``, and incremented
+        ``step_counter`` (or unchanged state if ``model_file`` is missing).
+
+    Raises
+    ------
+    ValueError
+        If ``model_file`` exists but training or held-out test configs are missing.
     """
     model_file = state.get("model_file") or getattr(
         state.get("mlip_strategy"), "model_file", None
@@ -1010,7 +1115,7 @@ def run_convergence_check(
 
     When ``require_model_file=True`` (default inside ``execute_mlip_training_block``),
     skips gracefully without raising if ``model_file`` was not produced on disk,
-    preserving ``route_mlip_training`` retry behavior.
+    preserving ``route_mlip_training`` retry behaviour.
 
     Parameters
     ----------
@@ -1331,7 +1436,24 @@ def run_rattle_perturbation(state: EnsembleState) -> EnsembleState:
 
 
 def run_mlip_structure_generation(state: EnsembleState) -> EnsembleState:
-    """Generate new structures via MLIP MD/OPT/DyNEB."""
+    """Generate new structures via MLIP MD, optimisation, or NEB.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"``, ``"mlip_strategy"``,
+        and ``"structure_gen_strategy"``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state pointing ``"configs"`` to the generated XYZ file.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is missing or empty.
+    """
     if not state.get("configs"):
         raise ValueError("No configurations provided in state")
 
@@ -1340,9 +1462,25 @@ def run_mlip_structure_generation(state: EnsembleState) -> EnsembleState:
 
 
 def run_apply_basin_constraints(state: EnsembleState) -> EnsembleState:
-    """
-    Apply basin constraints and run structure generation immediately.
-    This avoids writing intermediate files which would lose constraint information.
+    """Apply basin constraints in-memory and run structure generation immediately.
+
+    Avoids writing intermediate files that could lose ASE constraint metadata.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"`` and optional
+        ``calculation_kwargs["initial_sampling"]["basin_constraints"]``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state pointing ``"configs"`` to the basin MD output file.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is missing or empty.
     """
     logger.info("Running Basin-MD with applied constraints")
 
@@ -1384,8 +1522,24 @@ def run_apply_basin_constraints(state: EnsembleState) -> EnsembleState:
 
 
 def run_generate_neb_pairs(state: EnsembleState) -> EnsembleState:
-    """
-    Generate NEB pairs and run structure generation immediately.
+    """Generate NEB reaction pairs and immediately run structure generation on them.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"``, ``"structure_gen_strategy"``
+        (``MDGen`` or ``NEBGen``), and ``neb_config`` with ``"rxn_constraints_dict"``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``"configs"`` set to the generated structures and
+        ``"original_configs"`` preserved for downstream merging.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is empty or ``neb_config`` lacks ``"rxn_constraints_dict"``.
     """
     logger.info("Generating NEB pairs for structure generation")
     neb_structure_gen_params = None
@@ -1460,9 +1614,23 @@ def run_generate_neb_pairs(state: EnsembleState) -> EnsembleState:
 
 
 def run_config_fps_selection(state: EnsembleState) -> EnsembleState:
-    """
-    Run two-stage configuration selection.
-    Calculates global descriptors first, then runs selection.
+    """Run two-stage SOAP descriptor calculation and CUR/histogram/FPS selection.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"`` and
+        ``calculation_kwargs["fps_selection"]`` with ``"descriptor_string"``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state pointing ``"configs"`` to the final selected XYZ file.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is empty or ``"descriptor_string"`` is missing.
     """
     logger.info("Running configuration FPS selection...")
 
@@ -1524,7 +1692,25 @@ def run_config_fps_selection(state: EnsembleState) -> EnsembleState:
 
 
 def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
-    """Select non-redundant uncertain configurations via Sequential Batch LLPR."""
+    """Select non-redundant uncertain configurations via Sequential Batch LLPR.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"``, ``"mlip_strategy"``,
+        and optional ``calculation_kwargs["uncertainty_selection"]``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``"configs"`` pointing to the selected XYZ file and
+        ``"selected_count"`` populated.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is missing or empty.
+    """
     logger.info("Running uncertainty-based configuration selection...")
 
     if not state.get("configs"):
@@ -1591,8 +1777,24 @@ def run_config_uncertainty_selection(state: EnsembleState) -> EnsembleState:
 
 
 def run_topology_relabel(state: EnsembleState) -> EnsembleState:
-    """
-    Run topology-based re-labelling on configurations.
+    """Run topology-based relabelling and bypass-route ``"unknown"`` configurations.
+
+    Parameters
+    ----------
+    state : EnsembleState
+        Current workflow state containing ``"configs"`` and
+        ``calculation_kwargs["relabel_check"]["reference_configs"]``.
+
+    Returns
+    -------
+    EnsembleState
+        Updated state with ``"configs"`` pointing to known configurations and
+        ``"unknown_configs"`` tracking novel topologies for downstream merging.
+
+    Raises
+    ------
+    ValueError
+        If ``state["configs"]`` is empty or ``reference_configs`` is missing.
     """
     logger.info("Running topology-based re-labelling...")
 
@@ -1771,9 +1973,10 @@ def run_rematch_basin_collapse(state: EnsembleState) -> EnsembleState:
 def analyse_neb_pathways(state: EnsembleState) -> EnsembleState:
     """Execute NEB trajectory analysis and write figures to the iteration directory.
 
-    Parses configuration files in ``state["configs"]``, runs :class:`NEBAnalysis`,
-    and exports standardised matplotlib figures directly to the active iteration's
-    output directory. Does not mutate state dictionary payloads beyond step counting.
+    Parses configuration files in ``state["configs"]``, runs
+    [`NEBAnalysis`][mlipflow.core.neb_analysis.NEBAnalysis], and exports
+    standardised matplotlib figures directly to the active iteration's output
+    directory. Does not mutate state dictionary payloads beyond step counting.
 
     Parameters
     ----------

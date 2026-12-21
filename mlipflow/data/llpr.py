@@ -86,9 +86,9 @@ class PerElementLLPR:
     worst-atom structure force-error bounds in physical units (eV/A):
 
     1. Streams over training configurations to accumulate per-element ``float64``
-       Gram matrices :math:`G_Z = F_Z^T F_Z` and lower-triangular Cholesky factors
-       :math:`L_Z` of :math:`A_Z = G_Z + \\sigma_Z^2 I`.
-    2. Evaluates deterministic raw leverage :math:`\\sqrt{f_i^T A_Z^{-1} f_i}` via
+       Gram matrices $G_Z = F_Z^T F_Z$ and lower-triangular Cholesky factors
+       $L_Z$ of $A_Z = G_Z + \\sigma_Z^2 I$.
+    2. Evaluates deterministic raw leverage $\\sqrt{f_i^T A_Z^{-1} f_i}$ via
        ``torch.linalg.solve_triangular`` (never explicit inversion).
     3. Fits per-element split-conformal multipliers ``q_atom_by_z[Z]`` and
        structure-level correction factors ``q_struct`` at multiple coverage levels
@@ -98,7 +98,7 @@ class PerElementLLPR:
     Parameters
     ----------
     lambda_reg : float, default=1e-4
-        Dimensionless ridge regularization scaled by ``tr(G_Z) / D`` per element.
+        Dimensionless ridge regularisation scaled by ``tr(G_Z) / D`` per element.
     invariants_only : bool, default=True
         Whether to request invariant-only descriptors from ``MACECalculator``.
     device : str, default="cpu"
@@ -107,7 +107,7 @@ class PerElementLLPR:
         Default miscoverage rate used by ``score_atoms`` / ``score_configs`` when
         ``calibrated=True`` and ``delta`` is omitted (0.20 corresponds to 80% coverage).
     eps : float, default=1e-12
-        Numerical stabilizer added to raw denominators in conformal ratios.
+        Numerical stabiliser added to raw denominators in conformal ratios.
     """
 
     def __init__(
@@ -380,7 +380,7 @@ class PerElementLLPR:
 
         Works strictly on in-memory copies of ``self.gram_matrices`` and
         ``self.cholesky_factors`` while holding training prior variances
-        :math:`\\sigma_Z^2` and split-conformal multipliers fixed so calibrated
+        $\\sigma_Z^2$ and split-conformal multipliers fixed so calibrated
         scores decrease monotonically as environments are selected. Uses Minoux's
         Lazy Greedy max-heap and a batched initial scoring pass to preserve
         exact greedy ordering at a fraction of eager ``solve_triangular`` calls.
@@ -1197,12 +1197,12 @@ class PerElementLLPR:
 
     @classmethod
     def load(cls, path: str | Path, device: str = "cpu") -> PerElementLLPR:
-        """Load a serialized ``PerElementLLPR`` using ``torch.load(..., weights_only=True)``.
+        """Load a serialised ``PerElementLLPR`` using ``torch.load(..., weights_only=True)``.
 
         Parameters
         ----------
         path : str or Path
-            Path to the saved ``.pt`` artifact.
+            Path to the saved ``.pt`` artefact.
         device : str, default="cpu"
             Target PyTorch device for restored Gram matrices and Cholesky factors.
 

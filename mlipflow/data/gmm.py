@@ -1,3 +1,12 @@
+"""Legacy PyTorch Gaussian Mixture Model (GMM) utilities.
+
+Notes
+-----
+This module is retained for legacy compatibility with ``GMMLabelChecker`` and
+``species_chunked_louvain_clustering``. Primary active-learning uncertainty
+quantification has migrated to ``PerElementLLPR`` in ``mlipflow.data.llpr``.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -17,9 +26,10 @@ logger = logging.getLogger(__name__)
 
 
 class TorchGMM:
-    """
-    Gaussian Mixture Model (GMM) implemented in PyTorch for GPU-accelerated fitting and scoring.
-    Supports full covariance matrices.
+    """Gaussian Mixture Model (GMM) implemented in PyTorch with full covariances.
+
+    Retained for legacy compatibility; see ``mlipflow.data.llpr.PerElementLLPR``
+    for the primary active-learning UQ estimator.
     """
 
     def __init__(
@@ -30,6 +40,21 @@ class TorchGMM:
         jitter: float = 1e-4,
         dtype: torch.dtype = torch.float32,
     ):
+        """Initialise the ``TorchGMM``.
+
+        Parameters
+        ----------
+        n_components : int
+            Number of Gaussian mixture components ``K``.
+        n_features : int
+            Input feature dimensionality ``D``.
+        device : str, default="cuda"
+            PyTorch device for parameter tensors.
+        jitter : float, default=1e-4
+            Diagonal regularisation added to covariance matrices for stability.
+        dtype : torch.dtype, default=torch.float32
+            Floating-point precision used for model parameters.
+        """
         self.K = n_components
         self.D = n_features
         self.device = device
@@ -75,12 +100,14 @@ class TorchGMM:
         return -0.5 * quadrance + log_norm.unsqueeze(0)
 
     def fit(self, x: torch.Tensor, iters: int = 100):
-        """
-        Fits the GMM parameters (mu, sigma, pi) to the data using Expectation-Maximisation (EM).
+        """Fit the GMM parameters via Expectation-Maximisation (EM).
 
-        Args:
-            x (torch.Tensor): Training data. Shape: (N_samples, N_features).
-            iters (int): Number of EM iterations to run.
+        Parameters
+        ----------
+        x : torch.Tensor
+            Training data of shape ``(N_samples, N_features)``.
+        iters : int, default=100
+            Number of EM iterations to run.
         """
         x = x.to(self.dtype)
         # Handle K=1 separately to avoid unnecessary loops
@@ -119,14 +146,17 @@ class TorchGMM:
             )
 
     def score(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Computes the log-likelihood of each sample in x under the full mixture model.
+        """Compute the log-likelihood of each sample under the mixture model.
 
-        Args:
-            x (torch.Tensor): Input data. Shape: (N_samples, N_features).
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input data of shape ``(N_samples, N_features)``.
 
-        Returns:
-            torch.Tensor: Log-likelihood of each sample. Shape: (N_samples,).
+        Returns
+        -------
+        torch.Tensor
+            Log-likelihood of each sample with shape ``(N_samples,)``.
         """
         x = x.to(self.dtype)
         log_probs = self._component_log_pdf(x)
@@ -134,16 +164,17 @@ class TorchGMM:
         return torch.logsumexp(log_probs + torch.log(self.pi), dim=1)
 
     def posterior_log_probs(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Computes log posterior probabilities log P(k | x) for each sample and component,
-        using the log-sum-exp trick for numerical stability.
+        """Compute log posterior probabilities ``log P(k | x)`` using log-sum-exp.
 
-        Args:
-            x (torch.Tensor): Input data. Shape: (N_samples, N_features).
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input data of shape ``(N_samples, N_features)``.
 
-        Returns:
-            torch.Tensor: Log posterior probabilities. Shape: (N_samples, K).
-                          Each row can be exponentiated to obtain true posteriors that sum to 1.
+        Returns
+        -------
+        torch.Tensor
+            Log posterior probabilities of shape ``(N_samples, K)``.
         """
         x = x.to(self.dtype)
         log_probs = self._component_log_pdf(x)  # (N, K)
@@ -152,14 +183,17 @@ class TorchGMM:
         return weighted - torch.logsumexp(weighted, dim=1, keepdim=True)  # (N, K)
 
     def calculate_bic(self, x: torch.Tensor) -> float:
-        """
-        Calculates the Bayesian Information Criterion (BIC) for the current model.
+        """Calculate the Bayesian Information Criterion (BIC) for the current model.
 
-        Args:
-            x (torch.Tensor): Input data.
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input data of shape ``(N_samples, N_features)``.
 
-        Returns:
-            float: The computed BIC value.
+        Returns
+        -------
+        float
+            Computed BIC value.
         """
         x = x.to(self.dtype)
         N = x.shape[0]
@@ -180,25 +214,32 @@ def train_gmm(
     n_iters: int = 100,
     device: str = "cuda",
 ) -> TorchGMM:
-    """
-    Trains a Gaussian Mixture Model on the provided data.
+    """Train a Gaussian Mixture Model on PCA-reduced features.
 
-    If `k` is provided, fits a GMM with exactly `k` components, running `n_init`
-    restarts to avoid local optima and returning the model with the best log-likelihood.
+    If ``k`` is provided, fits a GMM with exactly ``k`` components using
+    ``n_init`` restarts and returns the model with the best log-likelihood.
+    If ``k`` is ``None``, sweeps from ``K=1`` to ``max_k`` and selects the
+    optimal ``K`` via the BIC elbow method.
 
-    If `k` is None, performs a parameter sweep from K=1 to `max_k`, running `n_init`
-    restarts per K, and uses the BIC elbow method to automatically select the optimal K.
+    Parameters
+    ----------
+    X_reduced : torch.Tensor
+        PCA-reduced features of shape ``(N_samples, n_components)``.
+    k : int or None, optional
+        Fixed number of components. If ``None``, sweeps up to ``max_k``.
+    max_k : int, default=30
+        Maximum ``K`` to evaluate when ``k`` is ``None``.
+    n_init : int, default=5
+        Number of random initialisations per ``K``.
+    n_iters : int, default=100
+        Maximum EM iterations per fit.
+    device : str, default="cuda"
+        PyTorch device string.
 
-    Args:
-        X_reduced: PCA-reduced features. Shape: (N_samples, n_components).
-        k: Fixed number of components. If None, sweeps up to max_k.
-        max_k: Maximum K to evaluate if k is None.
-        n_init: Number of random initialisations per K.
-        n_iters: Maximum EM iterations per fit.
-        device: Torch device string.
-
-    Returns:
-        The best fitted TorchGMM instance.
+    Returns
+    -------
+    TorchGMM
+        Best fitted ``TorchGMM`` instance.
     """
     logger.info("Running GMM-Fitting ...")
 
@@ -257,18 +298,22 @@ def train_gmm(
 
 
 def extract_species_labels(configs: list[ase.Atoms]) -> list[str]:
-    """
-    Reads the 'species' key from each config's info dict and returns a sorted
-    list of unique labels.
+    """Read ``atoms.info['species']`` from each configuration and return sorted unique labels.
 
-    Args:
-        configs: List of ASE Atoms objects, each carrying ``atoms.info['species']``.
+    Parameters
+    ----------
+    configs : list of ase.Atoms
+        List of ASE ``Atoms`` objects carrying ``atoms.info['species']``.
 
-    Returns:
+    Returns
+    -------
+    list of str
         Sorted list of unique species label strings.
 
-    Raises:
-        ValueError: If any config is missing the 'species' info key.
+    Raises
+    ------
+    ValueError
+        If any configuration is missing the ``"species"`` info key.
     """
     labels = []
     for at in configs:
@@ -291,16 +336,26 @@ def compute_descriptors(
     dtype: torch.dtype,
     atom_indices: slice | list[int] | np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Computes per-atom MACE descriptors and returns them in two forms.
+    """Compute per-atom MACE descriptors in padded and flattened tensor forms.
 
-    Args:
-        configs: List of ASE Atoms objects.
-        calc:    Initialised MACECalculator.
-        device:  Torch device string.
-        dtype:   Torch dtype.
-        atom_indices: Optional slice, list, or array to filter atoms
-                      (e.g., slice(48, None) for atoms[48:]).
+    Parameters
+    ----------
+    configs : list of ase.Atoms
+        Configurations to evaluate.
+    calc : mace.calculators.MACECalculator
+        Initialised MACE calculator exposing ``get_descriptors``.
+    device : str
+        PyTorch device string.
+    dtype : torch.dtype
+        Target floating-point tensor dtype.
+    atom_indices : slice, list of int, np.ndarray, or None, optional
+        Optional subset of atom indices (e.g. ``slice(48, None)``).
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Pair ``(X_padded, X_flat)`` of shapes ``(N_configs, A_max, D)`` and
+        ``(N_total_atoms, D)``.
     """
     if not isinstance(configs, list):
         configs = list(configs)
@@ -336,15 +391,20 @@ def compute_descriptors(
 def project_with_pca(
     X_padded: torch.Tensor, pca_V: torch.Tensor, pca_mean: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Project a padded descriptor tensor into a pre-fitted PCA space.
+    """Project a padded descriptor tensor into a pre-fitted PCA space.
 
-    Args:
-        X_padded: Shape ``(N, A_max, D)``.
-        pca_V:    PCA projection matrix.
-        pca_mean: Per-feature mean.
+    Parameters
+    ----------
+    X_padded : torch.Tensor
+        Padded descriptor tensor of shape ``(N, A_max, D)``.
+    pca_V : torch.Tensor
+        PCA projection matrix.
+    pca_mean : torch.Tensor
+        Per-feature mean vector.
 
-    Returns:
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
         Tuple ``(X_proj_padded, mask)``.
     """
     logger.info("Projecting descriptors into PCA space...")
@@ -373,19 +433,25 @@ def evaluate_structure_metric(
     pca_mean: torch.Tensor,
     metric: str = "log_likelihood",
 ) -> torch.Tensor:
-    """
-    Unified evaluation of structure-level GMM metrics using min-pooling over atoms
-    (the 'weakest link' principle).
+    """Evaluate structure-level GMM metrics using min-pooling over atoms.
 
-    Args:
-        gmm:        The trained GMM.
-        X_padded:   Padded atom descriptors. Shape: (N_structures, N_atoms_max, N_channels)
-        pca_V:      The PCA projection matrix (V) from the training set.
-        pca_mean:   The feature mean from the training set.
-        metric:     Either 'log_likelihood' (for uncertainty) or 'posterior' (for certainty).
+    Parameters
+    ----------
+    gmm : TorchGMM
+        Trained GMM instance.
+    X_padded : torch.Tensor
+        Padded atom descriptors of shape ``(N_structures, N_atoms_max, N_channels)``.
+    pca_V : torch.Tensor
+        PCA projection matrix from the training set.
+    pca_mean : torch.Tensor
+        Feature mean vector from the training set.
+    metric : {"log_likelihood", "posterior"}, default="log_likelihood"
+        Metric to evaluate per atom before min-pooling.
 
-    Returns:
-        torch.Tensor: 1D tensor of shape (N_structures,) containing the structure-level score.
+    Returns
+    -------
+    torch.Tensor
+        1-D tensor of shape ``(N_structures,)`` containing structure-level scores.
     """
     logger.info(f"Evaluating structure-level GMM metrics using {metric}...")
     device = X_padded.device
@@ -421,18 +487,23 @@ def evaluate_structure_metric(
 
 
 def evaluate_pool_uncertainty(best_gmm, pca_V, pca_mean, new_X_padded):
-    """
-    Evaluates the uncertainty of new molecular structures using a trained GMM.
-    Uncertainty is defined as the negative log-likelihood of the weakest atom.
+    """Evaluate structure uncertainty as the negative log-likelihood of the weakest atom.
 
-    Args:
-        best_gmm (TorchGMM): The GMM trained on the training set PCA features.
-        pca_V (torch.Tensor): The PCA projection matrix (V) from the training set.
-        pca_mean (torch.Tensor): The feature mean from the training set.
-        new_X_padded (torch.Tensor): Padded descriptors of new structures.
+    Parameters
+    ----------
+    best_gmm : TorchGMM
+        GMM trained on the training-set PCA features.
+    pca_V : torch.Tensor
+        PCA projection matrix from the training set.
+    pca_mean : torch.Tensor
+        Feature mean vector from the training set.
+    new_X_padded : torch.Tensor
+        Padded descriptors of candidate structures.
 
-    Returns:
-        torch.Tensor: 1D tensor of certainty scores (Higher score = More uncertain).
+    Returns
+    -------
+    torch.Tensor
+        1-D tensor of uncertainty scores (higher means more uncertain).
     """
     # Negative log-likelihood: high output = high uncertainty
     return -evaluate_structure_metric(
@@ -441,33 +512,41 @@ def evaluate_pool_uncertainty(best_gmm, pca_V, pca_mean, new_X_padded):
 
 
 def evaluate_structure_cluster_probability(gmm, X_padded, pca_V, pca_mean):
-    """
-    Computes structure-level GMM certainty using log-sum-exp-stable posteriors.
-    Certainty is the minimum across atoms of the max component posterior.
+    """Compute structure-level GMM certainty using log-sum-exp-stable posteriors.
 
-    Args:
-        gmm:        Fitted TorchGMM instance.
-        X_padded:   Padded descriptor tensor.
-        pca_V:      PCA projection matrix.
-        pca_mean:   PCA feature mean.
+    Parameters
+    ----------
+    gmm : TorchGMM
+        Fitted ``TorchGMM`` instance.
+    X_padded : torch.Tensor
+        Padded descriptor tensor.
+    pca_V : torch.Tensor
+        PCA projection matrix.
+    pca_mean : torch.Tensor
+        PCA feature mean vector.
 
-    Returns:
-        torch.Tensor: 1D tensor of certainty per structure in [0, 1].
+    Returns
+    -------
+    torch.Tensor
+        1-D tensor of structure certainty scores in ``[0, 1]``.
     """
     return evaluate_structure_metric(gmm, X_padded, pca_V, pca_mean, metric="posterior")
 
 
 def get_certainty_threshold(train_uncertainty_scores, certainty_percentile=0.80):
-    """
-    Calculates the uncertainty threshold corresponding to a specific certainty level
-    based on the training data distribution.
+    """Calculate the uncertainty threshold at a given training quantile.
 
-    Args:
-        train_uncertainty_scores (torch.Tensor): 1D tensor of uncertainty scores for the TRAINING set.
-        certainty_percentile (float): The target certainty level (e.g., 0.80 for 80%).
+    Parameters
+    ----------
+    train_uncertainty_scores : torch.Tensor
+        1-D tensor of uncertainty scores for the training set.
+    certainty_percentile : float, default=0.80
+        Target quantile level (e.g. ``0.80`` for the 80th percentile).
 
-    Returns:
-        float: The threshold score. Structures with a score HIGHER than this are below the certainty percentile.
+    Returns
+    -------
+    float
+        Threshold score above which structures fall outside the certainty quantile.
     """
     # Sort training scores in ascending order (most certain to least certain)
     sorted_train_scores, _ = torch.sort(train_uncertainty_scores)
@@ -487,16 +566,19 @@ def get_certainty_threshold(train_uncertainty_scores, certainty_percentile=0.80)
 
 
 def select_uncertain_structures(pool_uncertainty_scores, threshold):
-    """
-    Selects indices of structures from the pool that have an uncertainty score
-    higher than the defined threshold (i.e., they are 'below the certainty limit').
+    """Return indices of pool structures exceeding ``threshold``.
 
-    Args:
-        pool_uncertainty_scores (torch.Tensor): 1D tensor of scores for the NEW pool.
-        threshold (float): The threshold calculated from get_certainty_threshold.
+    Parameters
+    ----------
+    pool_uncertainty_scores : torch.Tensor
+        1-D tensor of uncertainty scores for the candidate pool.
+    threshold : float
+        Threshold computed by ``get_certainty_threshold``.
 
-    Returns:
-        torch.Tensor: 1D tensor containing the indices of the selected structures.
+    Returns
+    -------
+    torch.Tensor
+        1-D tensor containing indices of selected structures.
     """
     # Find all indices where the pool score is strictly greater than the threshold
     # (Greater score = higher uncertainty = lower certainty)
@@ -504,6 +586,20 @@ def select_uncertain_structures(pool_uncertainty_scores, threshold):
 
 
 def torch_pca_dynamic(X, threshold=0.95):
+    """Run SVD-based PCA retaining enough components to reach ``threshold`` variance.
+
+    Parameters
+    ----------
+    X : torch.Tensor
+        Input feature matrix of shape ``(N_samples, D)``.
+    threshold : float, default=0.95
+        Target cumulative explained variance ratio.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+        Tuple ``(X_reduced, V, mean, n_components)``.
+    """
     logger.info(f"Running PCA with threshold={threshold}...")
     # 1. Center the data
     mean = torch.mean(X, dim=0)

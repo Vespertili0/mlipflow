@@ -38,7 +38,7 @@ def resolve_calculator_output_prefix(calculator: Any, default_prefix: str) -> st
     Returns
     -------
     str
-        Effective output prefix to pass to ``wfl`` result serialization.
+        Effective output prefix to pass to ``wfl`` result serialisation.
     """
     if isinstance(calculator, tuple) and len(calculator) >= 3:
         calc_cls, calc_kwargs = calculator[0], calculator[2]
@@ -245,23 +245,36 @@ def run_chunked_qe_sp(
     dipole: bool = False,
     dftd3: bool = False,
 ) -> None:
-    """
-    Run a chunked single point calculation using the provided calculator.
+    """Run chunked Quantum ESPRESSO single-point calculations.
 
-    This function splits the input file into chunks of a specified size,
-    runs single point calculations on each chunk, and merges the results
-    into a single output file.
+    Splits the input configurations into batches of ``chunk_size``, runs
+    single-point calculations on each chunk, and merges the results into a
+    single output file.
 
-    Args:
-        in_file (str): Input file path.
-        out_file (str): Output file path.
-        chunk_size (int): Size of chunks.
-        qchem_strategy (object): Strategy object for QChem calculation.
-        ecut_eV (int): Energy cutoff in eV. Defaults to 450.
-        kpts (tuple): K-points tuple. Defaults to (3,3,1).
-        num_inputs_per_queued_job (int): Number of inputs per queued job. Defaults to 2.
-        dipole (bool): Whether to include dipole correction. Defaults to False.
-        dftd3 (bool): Whether to include DFT-D3 correction. Defaults to False.
+    Parameters
+    ----------
+    in_file : str
+        Input file path (or iterable accepted by ``ConfigSet``).
+    out_file : str
+        Output file path.
+    chunk_size : int
+        Maximum number of configurations per chunk.
+    qchem_strategy : object
+        Quantum chemistry strategy instance providing ``qe_prefix``,
+        ``get_calculator``, and ``remote_info``.
+    keep_info_keys : list of str or None, optional
+        Keys in ``atoms.info`` preserved when merging chunks. Defaults to
+        ``["DFT_energy"]``.
+    ecut_eV : int, default=450
+        Plane-wave energy cutoff in eV.
+    kpts : tuple, default=(3, 3, 1)
+        Monkhorst-Pack k-point grid.
+    num_inputs_per_queued_job : int, default=2
+        Number of inputs bundled per queued remote job.
+    dipole : bool, default=False
+        Whether to include dipole correction.
+    dftd3 : bool, default=False
+        Whether to include DFT-D3 dispersion correction.
     """
     if keep_info_keys is None:
         keep_info_keys = ["DFT_energy"]
@@ -315,15 +328,19 @@ def run_chunked_qe_sp(
 
 
 def _chunk_indices(in_file: str, chunk_size: int = 50) -> list[str]:
-    """
-    Generate chunk indices for splitting the file.
+    """Generate slice index strings for splitting a configuration file.
 
-    Args:
-        in_file (str): Input file path or ConfigSet object.
-        chunk_size (int): Size of chunks. Defaults to 50.
+    Parameters
+    ----------
+    in_file : str
+        Input file path or ``ConfigSet`` object.
+    chunk_size : int, default=50
+        Size of each chunk.
 
-    Returns:
-        list[str]: List of index strings in format 'start:end'.
+    Returns
+    -------
+    list of str
+        Index range strings in ``"start:end"`` format.
     """
     configs = list(ConfigSet(in_file))
     n_configs = len(configs)

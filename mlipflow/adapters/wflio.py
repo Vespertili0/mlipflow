@@ -63,9 +63,7 @@ _default_properties = ["energy", "forces"]  # , "stress"
 
 # calculator classes for remote jobs
 class GAPCalc(WFLFileIOCalculator, Potential):
-    """
-    Calculator class for GAP potentials that integrates with WFL workflows.
-    """
+    """Calculator class for GAP potentials that integrates with WFL workflows."""
 
     def __init__(
         self,
@@ -75,15 +73,20 @@ class GAPCalc(WFLFileIOCalculator, Potential):
         scratchdir: str | None = None,
         **kwargs,
     ):
-        """
-        Initialise the GAPCalc.
+        """Initialise the ``GAPCalc``.
 
-        Args:
-            keep_files (str): Files to keep. Defaults to 'default'.
-            rundir_prefix (str): Prefix for the run directory. Defaults to 'run_GAP_'.
-            workdir (str | None): Working directory. Defaults to None.
-            scratchdir (str | None): Scratch directory. Defaults to None.
-            **kwargs: Additional arguments for the calculator.
+        Parameters
+        ----------
+        keep_files : str, default="default"
+            Files to retain in each run directory.
+        rundir_prefix : str, default="run_GAP_"
+            Prefix for the temporary run directory.
+        workdir : str or None, optional
+            Working directory for execution.
+        scratchdir : str or None, optional
+            Scratch directory for temporary files.
+        **kwargs : Any
+            Additional arguments forwarded to ``WFLFileIOCalculator`` and ``Potential``.
         """
 
         # WFLFileIOCalculator is a mixin, will call remaining superclass constructors
@@ -101,13 +104,16 @@ class GAPCalc(WFLFileIOCalculator, Potential):
         properties: list[str] = _default_properties,
         system_changes: list[str] = all_changes,
     ) -> None:
-        """
-        Perform the calculation.
+        """Perform the GAP calculation inside an isolated WFL run directory.
 
-        Args:
-            atoms (ase.Atoms): Atoms object.
-            properties (list[str]): List of properties to calculate.
-            system_changes (list[str]): List of changes in the system.
+        Parameters
+        ----------
+        atoms : ase.Atoms or None, optional
+            Atomic configuration to evaluate.
+        properties : list of str, optional
+            Properties to calculate (defaults to ``["energy", "forces"]``).
+        system_changes : list of str, optional
+            List of system changes since the previous evaluation.
         """
         # from WFLFileIOCalculator
         self.setup_rundir()
@@ -124,9 +130,7 @@ class GAPCalc(WFLFileIOCalculator, Potential):
 
 
 class MACECalc(WFLFileIOCalculator, MACECalculator):
-    """
-    Calculator class for MACE potentials that integrates with WFL workflows
-    """
+    """Calculator class for MACE potentials that integrates with WFL workflows."""
 
     def __init__(
         self,
@@ -136,15 +140,20 @@ class MACECalc(WFLFileIOCalculator, MACECalculator):
         scratchdir: str | None = None,
         **kwargs,
     ):
-        """
-        Initialise the MACECalc.
+        """Initialise the ``MACECalc``.
 
-        Args:
-            keep_files (str): Files to keep. Defaults to 'default'.
-            rundir_prefix (str): Prefix for the run directory. Defaults to 'run_MACE_'.
-            workdir (str | None): Working directory. Defaults to None.
-            scratchdir (str | None): Scratch directory. Defaults to None.
-            **kwargs: Additional arguments for the calculator.
+        Parameters
+        ----------
+        keep_files : str, default="default"
+            Files to retain in each run directory.
+        rundir_prefix : str, default="run_MACE_"
+            Prefix for the temporary run directory.
+        workdir : str or None, optional
+            Working directory for execution.
+        scratchdir : str or None, optional
+            Scratch directory for temporary files.
+        **kwargs : Any
+            Additional arguments forwarded to ``WFLFileIOCalculator`` and ``MACECalculator``.
         """
 
         # WFLFileIOCalculator is a mixin, will call remaining superclass constructors
@@ -162,13 +171,16 @@ class MACECalc(WFLFileIOCalculator, MACECalculator):
         properties: list[str] = _default_properties,
         system_changes: list[str] = all_changes,
     ) -> None:
-        """
-        Perform the calculation.
+        """Perform the MACE calculation inside an isolated WFL run directory.
 
-        Args:
-            atoms (ase.Atoms): Atoms object.
-            properties (list[str]): List of properties to calculate.
-            system_changes (list[str]): List of changes in the system.
+        Parameters
+        ----------
+        atoms : ase.Atoms or None, optional
+            Atomic configuration to evaluate.
+        properties : list of str, optional
+            Properties to calculate (defaults to ``["energy", "forces"]``).
+        system_changes : list of str, optional
+            List of system changes since the previous evaluation.
         """
         if atoms is not None:
             self.atoms = atoms.copy()
@@ -195,14 +207,15 @@ class MACECalc(WFLFileIOCalculator, MACECalculator):
 class MACELLPRCalculator(Calculator):
     """Pickle-safe ASE calculator combining MACE, optional DFT-D3, and inline LLPR UQ.
 
-    Initialized purely from serializable parameters so ``pickle`` and ``wfl``'s
+    Initialised purely from serialisable parameters so ``pickle`` and ``wfl``'s
     ``construct_calculator_picklesafe`` work seamlessly across local and remote
     ``expyre`` workers. Live PyTorch calculators and ``PerElementLLPR`` state are
-    constructed lazily on first use and dropped on serialization.
+    constructed lazily on first use and dropped on serialisation.
 
     When ``compute_uq=True`` and ``uq_file`` is provided, computes calibrated
     per-atom and worst-atom force-error bounds in a single descriptor pass via
-    :meth:`PerElementLLPR.score_atoms_multi_delta` and attaches:
+    [`PerElementLLPR.score_atoms_multi_delta`][mlipflow.data.llpr.PerElementLLPR.score_atoms_multi_delta]
+    and attaches:
 
     - ``atoms.arrays[f"{prefix}atom_uq"]``: per-atom bound at ``primary_delta``
     - ``atoms.info[f"{prefix}max_uq"]``: worst-atom bound at ``primary_delta``
@@ -238,9 +251,9 @@ class MACELLPRCalculator(Calculator):
         model_paths : str or Path
             Path to the MACE ``.model`` file.
         uq_file : str or Path or None, optional
-            Path to the serialized ``PerElementLLPR`` ``.pt`` artifact.
+            Path to the serialised ``PerElementLLPR`` ``.pt`` artefact.
         dispersion : bool, default=True
-            If True, adds BJ-damped ``TorchDFTD3Calculator`` energy/forces/stress.
+            If ``True``, adds BJ-damped ``TorchDFTD3Calculator`` energy/forces/stress.
         dtype : str, default="float32"
             Floating-point precision (``"float32"`` or ``"float64"``).
         device : str, default="cpu"
@@ -248,14 +261,14 @@ class MACELLPRCalculator(Calculator):
         atom_indices : slice or Sequence of int or np.ndarray, optional
             Optional subset of active atom indices for LLPR scoring.
         exclude_fixed : bool, default=True
-            If True, excludes ASE ``FixAtoms`` constrained atoms from LLPR scoring.
+            If ``True``, excludes ASE ``FixAtoms`` constrained atoms from LLPR scoring.
         prefix : str, default="MACE_"
             Prefix for dispersion-free MACE properties and ``atoms.arrays`` / ``atoms.info`` UQ keys.
         d3_prefix : str or None, optional
             Prefix for dispersion-corrected MACE+D3 properties. Defaults to
             ``f"{prefix.rstrip('_')}D3_"`` (i.e. ``"MACED3_"`` for ``prefix="MACE_"``).
         record_raw_mace : bool, default=True
-            If True and ``dispersion=True``, attach both raw dispersion-free
+            If ``True`` and ``dispersion=True``, attach both raw dispersion-free
             ``{prefix}*`` and dispersion-corrected ``{d3_prefix}*`` properties
             onto ``atoms`` in a single pass.
         primary_delta : float, default=0.50
@@ -263,10 +276,10 @@ class MACELLPRCalculator(Calculator):
         p90_delta : float or None, default=0.10
             Optional secondary miscoverage level for ``{prefix}max_uq_p90``.
         compute_uq : bool, default=True
-            If True (and ``uq_file`` is provided), evaluate and attach inline LLPR UQ.
+            If ``True`` (and ``uq_file`` is provided), evaluate and attach inline LLPR UQ.
         attach_d3_properties : bool, default=True
-            If True (default), attach ``{d3_prefix}*`` alongside ``{prefix}*`` onto
-            ``atoms``. When False, still computes and returns dispersion-corrected
+            If ``True`` (default), attach ``{d3_prefix}*`` alongside ``{prefix}*`` onto
+            ``atoms``. When ``False``, still computes and returns dispersion-corrected
             totals via ``self.results`` and attaches raw ``{prefix}*`` (when
             ``record_raw_mace=True``) plus UQ keys, while skipping ``{d3_prefix}*``
             attachment so ``wfl.calculators.generic.calculate(output_prefix=d3_prefix)``
@@ -310,13 +323,45 @@ class MACELLPRCalculator(Calculator):
         d3_prefix: str | None = None,
         **_ignored: Any,
     ) -> str:
-        """Resolve effective ``wfl`` output prefix for a recipe without clobbering raw MACE."""
+        """Resolve effective ``wfl`` output prefix for a recipe without clobbering raw MACE.
+
+        Parameters
+        ----------
+        default_prefix : str
+            Caller-requested output prefix.
+        dispersion : bool, default=True
+            Whether DFT-D3 dispersion is enabled.
+        record_raw_mace : bool, default=True
+            Whether raw dispersion-free ``MACE_*`` properties are also recorded.
+        prefix : str, default="MACE_"
+            Prefix for raw MACE properties.
+        d3_prefix : str or None, optional
+            Prefix for dispersion-corrected properties.
+        **_ignored : Any
+            Additional recipe keyword arguments ignored during resolution.
+
+        Returns
+        -------
+        str
+            Effective prefix for ``wfl`` result serialisation.
+        """
         if dispersion and record_raw_mace and default_prefix == prefix:
             return d3_prefix if d3_prefix is not None else f"{prefix.rstrip('_')}D3_"
         return default_prefix
 
     def resolve_output_prefix(self, default_prefix: str) -> str:
-        """Resolve effective ``wfl`` output prefix for this live calculator instance."""
+        """Resolve effective ``wfl`` output prefix for this live calculator instance.
+
+        Parameters
+        ----------
+        default_prefix : str
+            Caller-requested output prefix.
+
+        Returns
+        -------
+        str
+            Effective prefix for ``wfl`` result serialisation.
+        """
         return self.resolve_output_prefix_from_kwargs(
             default_prefix,
             dispersion=self.dispersion,
@@ -329,7 +374,20 @@ class MACELLPRCalculator(Calculator):
     def adapt_kwargs_for_output_prefix(
         cls, output_prefix: str, **kwargs: Any
     ) -> dict[str, Any]:
-        """Adapt recipe kwargs so ``wfl`` owns ``{d3_prefix}*`` without collisions."""
+        """Adapt recipe kwargs so ``wfl`` owns ``{d3_prefix}*`` without collisions.
+
+        Parameters
+        ----------
+        output_prefix : str
+            Effective ``wfl`` output prefix.
+        **kwargs : Any
+            Calculator recipe keyword arguments.
+
+        Returns
+        -------
+        dict of str to Any
+            Updated copy of ``kwargs``.
+        """
         updated = dict(kwargs)
         dispersion = bool(updated.get("dispersion", True))
         prefix = str(updated.get("prefix", "MACE_"))
@@ -342,7 +400,18 @@ class MACELLPRCalculator(Calculator):
         return updated
 
     def with_output_prefix(self, output_prefix: str) -> MACELLPRCalculator:
-        """Return a clone that skips attaching ``{d3_prefix}*`` when ``wfl`` owns it."""
+        """Return a clone that skips attaching ``{d3_prefix}*`` when ``wfl`` owns it.
+
+        Parameters
+        ----------
+        output_prefix : str
+            Effective ``wfl`` output prefix.
+
+        Returns
+        -------
+        MACELLPRCalculator
+            Either ``self`` or a shallow clone with ``attach_d3_properties=False``.
+        """
         if (
             self.dispersion
             and output_prefix == self.d3_prefix
@@ -370,7 +439,7 @@ class MACELLPRCalculator(Calculator):
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore serializable configuration with lazy handles uninitialized."""
+        """Restore serialisable configuration with lazy handles uninitialised."""
         self.__dict__.update(state)
         self._mace_calc = None
         self._dispersion_calc = None
@@ -397,7 +466,20 @@ class MACELLPRCalculator(Calculator):
     def get_descriptors(
         self, atoms: Atoms | None = None, invariants_only: bool = True
     ) -> np.ndarray:
-        """Expose underlying MACE per-atom descriptors without unwrapping."""
+        """Expose underlying MACE per-atom descriptors without unwrapping.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms or None, optional
+            Configuration to evaluate. Defaults to ``self.atoms``.
+        invariants_only : bool, default=True
+            Whether to return invariant descriptor features only.
+
+        Returns
+        -------
+        np.ndarray
+            Per-atom MACE descriptor array.
+        """
         self._ensure_initialized()
         target = atoms if atoms is not None else self.atoms
         return self._mace_calc.get_descriptors(target, invariants_only=invariants_only)
@@ -438,6 +520,18 @@ class MACELLPRCalculator(Calculator):
 
         A changed constraint set alters the atoms scored for UQ without moving
         them, so cached UQ must be invalidated.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms
+            Configuration to compare against ``self.atoms``.
+        tol : float, default=1e-15
+            Numerical comparison tolerance passed to ``Calculator.check_state``.
+
+        Returns
+        -------
+        list of str
+            List of changed system attributes.
         """
         changes = list(super().check_state(atoms, tol=tol))
         if (
@@ -464,7 +558,22 @@ class MACELLPRCalculator(Calculator):
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
-        """Return property and ensure cached dual/UQ annotations are attached on cache hits."""
+        """Return property and ensure cached dual/UQ annotations are attached on cache hits.
+
+        Parameters
+        ----------
+        name : str
+            Property name (e.g. ``"energy"``, ``"forces"``, ``"stress"``).
+        atoms : ase.Atoms or None, optional
+            Configuration to evaluate. Defaults to ``self.atoms``.
+        allow_calculation : bool, default=True
+            Whether to trigger ``calculate`` if the property is not cached.
+
+        Returns
+        -------
+        Any
+            Calculated or cached property value.
+        """
         result = super().get_property(
             name, atoms=atoms, allow_calculation=allow_calculation
         )
@@ -481,7 +590,17 @@ class MACELLPRCalculator(Calculator):
         properties: Sequence[str] = _default_properties,
         system_changes: list[str] = all_changes,
     ) -> None:
-        """Evaluate MACE (+ optional D3) and optional single-pass multi-delta LLPR UQ."""
+        """Evaluate MACE (+ optional D3) and optional single-pass multi-delta LLPR UQ.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms or None, optional
+            Atomic configuration to evaluate.
+        properties : Sequence of str, optional
+            Properties to calculate (defaults to ``["energy", "forces"]``).
+        system_changes : list of str, optional
+            List of system changes since the previous evaluation.
+        """
         super().calculate(atoms, list(properties), system_changes)
         self._ensure_initialized()
 
@@ -649,7 +768,7 @@ class ForceCheck(AbortSimBase):
         uq_threshold: float | None = None,
         uq_key: str = "MACE_max_uq_p90",
     ):
-        """Initialise the ForceCheck abort criteria.
+        """Initialise the ``ForceCheck`` abort criteria.
 
         Parameters
         ----------
@@ -659,7 +778,7 @@ class ForceCheck(AbortSimBase):
             Number of consecutive failed steps required to trigger MD abort.
         uq_threshold : float or None, optional
             Optional maximum allowed calibrated worst-atom uncertainty bound (eV/A).
-            When ``None``, preserves legacy raw-force-only abort behavior.
+            When ``None``, preserves legacy raw-force-only abort behaviour.
         uq_key : str, default="MACE_max_uq_p90"
             ``atoms.info`` key read for uncertainty gating when ``uq_threshold`` is set.
         """
@@ -681,7 +800,7 @@ class ForceCheck(AbortSimBase):
         Returns
         -------
         bool
-            True if within force (and optional UQ) thresholds, False otherwise.
+            ``True`` if within force (and optional UQ) thresholds, ``False`` otherwise.
         """
         if not bool(self.threshold > np.max(np.abs(at.calc.get_forces()))):
             return False
@@ -711,14 +830,17 @@ class ForceCheck(AbortSimBase):
 
 # trajectory selection function
 def select_config(traj: list[object]) -> list[object]:
-    """
-    Select configurations from a trajectory.
+    """Select configurations from a trajectory.
 
-    Args:
-        traj (list[ase.Atoms]): Trajectory list of Atoms objects.
+    Parameters
+    ----------
+    traj : list of ase.Atoms
+        Trajectory list of ``Atoms`` objects.
 
-    Returns:
-        list[ase.Atoms]: Selected configurations.
+    Returns
+    -------
+    list of ase.Atoms
+        Selected single-element slice from ``traj``.
     """
     if len(traj) < 10 or len(traj) == 500:
         return traj[-1:]

@@ -493,7 +493,7 @@ def log_convergence_table(report: dict[str, Any], iteration: int | None = None) 
     Parameters
     ----------
     report : dict of str to Any
-        Report dictionary returned by :func:`evaluate_element_convergence`.
+        Report dictionary returned by [`evaluate_element_convergence`][mlipflow.data.selection.evaluate_element_convergence].
     iteration : int or None, optional
         Active-learning iteration index displayed in the table header.
 
@@ -675,9 +675,9 @@ def select_by_uncertainty(
 ) -> list[Atoms]:
     """Select non-redundant uncertain structures via Sequential Batch LLPR.
 
-    Loads a calibrated :class:`PerElementLLPR` artifact, identifies candidate
-    structures whose calibrated worst-atom force-error bound exceeds
-    ``force_tol_eVA`` (at miscoverage ``delta``, default ``0.50``), and applies
+    Loads a calibrated [`PerElementLLPR`][mlipflow.data.llpr.PerElementLLPR] artefact,
+    identifies candidate structures whose calibrated worst-atom force-error bound
+    exceeds ``force_tol_eVA`` (at miscoverage ``delta``, default ``0.50``), and applies
     greedy per-element Gram/Cholesky updates on an in-memory copy of the Gram
     matrices to suppress near-duplicate local atomic environments without an
     arbitrary per-iteration count cap.
@@ -691,7 +691,7 @@ def select_by_uncertainty(
     mlip_strategy : MACEModel
         MLIP strategy providing ``model_file``, ``mlip_prefix``, and default ``uq_file``.
     uq_file : str or Path or None, optional
-        Path to the serialized ``PerElementLLPR`` ``.pt`` artifact. Defaults to
+        Path to the serialised ``PerElementLLPR`` ``.pt`` artefact. Defaults to
         ``mlip_strategy.uq_file``.
     force_tol_eVA : float, default=0.10
         Physical worst-atom force-error tolerance in eV/A.
@@ -716,7 +716,7 @@ def select_by_uncertainty(
     element_metrics : dict of int to dict, optional
         Per-element validation metrics (``mae``, ``p90``, ``max_err``) keyed by
         atomic number ``Z``. If ``None``, falls back to ``llpr.element_metrics``
-        stored in the ``.pt`` artifact.
+        stored in the ``.pt`` artefact.
     element_error_target : float or dict of int to float or None, optional
         Target element error in eV/A gating the ``min_select_count`` fallback.
         Defaults to ``force_tol_eVA`` when ``None``.
