@@ -45,7 +45,21 @@ def _make_file_handler(
 def setup_logging(
     log_file: str | Path | None = None, console_level: int = logging.INFO
 ) -> logging.Logger:
-    """Configure idempotent file and console logging on the ``mlipflow`` logger."""
+    """Configure idempotent file and console logging on the ``mlipflow`` logger.
+
+    Parameters
+    ----------
+    log_file : str or Path or None, optional
+        Explicit destination log file path. If ``None``, reads ``MLIPFLOW_LOG_FILE``
+        or defaults to ``"LOG.log"``.
+    console_level : int, default=logging.INFO
+        Logging level applied to the stdout stream handler.
+
+    Returns
+    -------
+    logging.Logger
+        Configured package logger named ``"mlipflow"``.
+    """
     pkg_logger = logging.getLogger("mlipflow")
     pkg_logger.setLevel(logging.DEBUG)
     pkg_logger.propagate = True
@@ -95,13 +109,43 @@ def setup_logging(
 
 
 def get_model_name(mlip_dir: str, fit_idx: int, mlip_prefix: str) -> str:
-    """Get the model name based on the MLIP prefix and fit index."""
+    """Build the model file path based on the MLIP prefix and fit index.
+
+    Parameters
+    ----------
+    mlip_dir : str
+        Directory containing MLIP model artefacts.
+    fit_idx : int
+        Fit iteration index.
+    mlip_prefix : str
+        Model prefix (``"MACE"`` or ``"GAP"``).
+
+    Returns
+    -------
+    str
+        Formatted path ``"<mlip_dir>/<mlip_prefix>_<fit_idx>.<ext>"``.
+    """
     model_fmt = {"MACE": "model", "GAP": "xml"}.get(mlip_prefix)
     return str(Path(mlip_dir) / f"{mlip_prefix}_{fit_idx}.{model_fmt}")
 
 
 def initialise_ensembles(ensemble_traj: str, files: dict) -> None:
-    """Initialise ensemble from trajectory file."""
+    """Initialise an ensemble XYZ file from a source trajectory file.
+
+    Parameters
+    ----------
+    ensemble_traj : str
+        Path to the source trajectory file.
+    files : dict
+        Mapping containing ``"ensemble_traj"`` and ``"ensemble_xyz"`` destination paths.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``ensemble_traj`` does not exist on disk.
+    RuntimeError
+        If copying or converting the trajectory fails.
+    """
     if not Path(ensemble_traj).exists():
         raise FileNotFoundError(f"Ensemble trajectory file {ensemble_traj} not found")
     try:
@@ -113,7 +157,15 @@ def initialise_ensembles(ensemble_traj: str, files: dict) -> None:
 
 
 def move_mace_model_file(mlip_dir: str, file_prefix: str) -> None:
-    """Move the compiled MACE model file to the MLIP directory."""
+    """Copy a compiled MACE model file into the top-level MLIP directory.
+
+    Parameters
+    ----------
+    mlip_dir : str
+        Root MLIP directory containing ``MACE_model/``.
+    file_prefix : str
+        Prefix of the compiled model (expects ``<file_prefix>_compiled.model``).
+    """
     shutil.copy2(
         Path(mlip_dir) / "MACE_model" / f"{file_prefix}_compiled.model",
         Path(mlip_dir) / f"{file_prefix}.model",
@@ -121,15 +173,17 @@ def move_mace_model_file(mlip_dir: str, file_prefix: str) -> None:
 
 
 def clean_up(key: str = "_chunk_") -> None:
-    """
-    Clean up directories and files matching the key.
+    """Remove directories and files in the current working directory matching ``key``.
 
-    Args:
-        key (str): Substring to identify files/directories to remove.
-    Raises:
-        RuntimeError: If an error occurs during removal.
-    Returns:
-        None
+    Parameters
+    ----------
+    key : str, default="_chunk_"
+        Substring identifying files or directories to delete.
+
+    Raises
+    ------
+    RuntimeError
+        If removing any matching file or directory fails.
     """
     try:
         run_dirs = [rd for rd in Path().iterdir() if key in rd.name]

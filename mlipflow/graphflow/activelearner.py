@@ -71,7 +71,21 @@ def _propagate_iteration(state: ActiveLearningFlow) -> EnsembleState:
 
 
 def generate_new_structures(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Run structure generation subgraph."""
+    """Run the structure generation subgraph for the current iteration.
+
+    Uses ``execute_initial_basin_pathsampling_md_block`` on iteration 0 and
+    ``execute_opt_neb_combination_block`` on subsequent iterations.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Updated state containing the generation subgraph output.
+    """
     es = _propagate_iteration(state)
     if state.get("iteration", 0) == 0:
         subgraph_out = execute_initial_basin_pathsampling_md_block().invoke(es)
@@ -81,7 +95,19 @@ def generate_new_structures(state: ActiveLearningFlow) -> ActiveLearningFlow:
 
 
 def route_after_generation(state: ActiveLearningFlow) -> str:
-    """Short-circuit straight to convergence check when zero structures were selected."""
+    """Short-circuit straight to convergence check when zero structures were selected.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state after generation.
+
+    Returns
+    -------
+    str
+        ``"DONE"`` if zero candidates were selected (or all files are empty),
+        otherwise ``"run_dft"``.
+    """
     es = state.get("ensemble_state", {})
     if es.get("selected_count") == 0:
         logger.info(
@@ -102,14 +128,37 @@ def route_after_generation(state: ActiveLearningFlow) -> str:
 
 
 def calculate_dft_level(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Run DFT single-point subgraph."""
+    """Run the chunked DFT single-point and splitting subgraph.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Updated state containing the DFT subgraph output.
+    """
     es = _propagate_iteration(state)
     subgraph_out = execute_dft_single_point_block().invoke(es)
     return {**state, "ensemble_state": subgraph_out}
 
 
 def train_new_mlip_model(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Run MLIP training subgraph and synchronize model/dataset state."""
+    """Run the MLIP training subgraph and synchronise model/dataset state.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Updated state with accumulated training/test sets, versioned model
+        paths, and optional ``element_metrics`` / ``converged`` fields.
+    """
     ensemble_state = _propagate_iteration(state)
 
     # Accumulate training configs without duplicates
@@ -159,20 +208,53 @@ def train_new_mlip_model(state: ActiveLearningFlow) -> ActiveLearningFlow:
 
 
 def check_mlip_training_completion(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Passthrough node for training completion inspection."""
+    """Passthrough node for inspecting MLIP training completion.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Unchanged workflow state.
+    """
     return state
 
 
 # Gate function checking MLIP training completion
 def route_mlip_training(state: ActiveLearningFlow):
-    """Route based on whether a trained model file exists."""
+    """Route based on whether a trained model file exists.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    str
+        ``"DONE"`` if ``model_file`` is present, otherwise ``"loop"``.
+    """
     if state.get("model_file") or state.get("ensemble_state", {}).get("model_file"):
         return "DONE"
     return "loop"
 
 
 def check_convergence(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Evaluate or lift per-element convergence status before loop finalisation."""
+    """Evaluate or lift per-element convergence status before loop finalisation.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Updated state with ``converged`` and optional ``element_metrics`` lifted.
+    """
     es = state["ensemble_state"]
     if "convergence_report" in es:
         updated: dict[str, Any] = {**state}
@@ -198,7 +280,18 @@ def check_convergence(state: ActiveLearningFlow) -> ActiveLearningFlow:
 
 
 def finalising_learning_loop(state: ActiveLearningFlow) -> ActiveLearningFlow:
-    """Terminal node for loop finalisation."""
+    """Terminal node for active-learning loop finalisation.
+
+    Parameters
+    ----------
+    state : ActiveLearningFlow
+        Top-level active-learning workflow state.
+
+    Returns
+    -------
+    ActiveLearningFlow
+        Final workflow state.
+    """
     return state
 
 

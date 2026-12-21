@@ -345,16 +345,16 @@ def species_chunked_louvain_clustering(
     device : str
         Torch device string (``"cpu"`` or ``"cuda"``).
     energy_tol : float, optional
-        Thermal energy scale :math:`\\tau_E` in eV.  Pairs with
-        :math:`|\\Delta E| > \\tau_E` are pruned (Stage 1) and surviving
+        Thermal energy scale $\\tau_E$ in eV.  Pairs with
+        $|\\Delta E| > \\tau_E$ are pruned (Stage 1) and surviving
         edges decay exponentially with this scale (Stage 2).
         Default ``0.05``.
     network_threshold : float, optional
-        Structural similarity lower-bound :math:`\\tau_S`.  ReMATCH
+        Structural similarity lower-bound $\\tau_S$.  ReMATCH
         scores below this value are pruned.  Default ``0.90``.
     resolution : float, optional
-        Louvain resolution parameter :math:`\\gamma`.  Values :math:`\\ge
-        1.0` penalise large communities, protecting shallow micro-basins.
+        Louvain resolution parameter $\\gamma$.  Values $\\ge 1.0$
+        penalise large communities, protecting shallow micro-basins.
         Default ``1.0``.
     gamma : float, optional
         ReMATCH entropic regularisation strength.  Default ``0.1``.

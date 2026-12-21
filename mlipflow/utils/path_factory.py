@@ -101,14 +101,16 @@ def create_iteration_directory(
     Returns
     -------
     dict[str, str]
-        A mapping of logical names to created directory paths::
+        A mapping of logical names to created directory paths:
 
-            {
-                "iter_dir": "<workdir>/iter_<iteration>",
-                "mlip_dir": "<workdir>/iter_<iteration>/MLIP",
-                "sgen_dir": "<workdir>/iter_<iteration>/SGEN",
-                "ensemble_dir": "<workdir>/ENSEMBLE",
-            }
+        ```python
+        {
+            "iter_dir": "<workdir>/iter_<iteration>",
+            "mlip_dir": "<workdir>/iter_<iteration>/MLIP",
+            "sgen_dir": "<workdir>/iter_<iteration>/SGEN",
+            "ensemble_dir": "<workdir>/ENSEMBLE",
+        }
+        ```
     """
     base = Path(workdir)
     iter_dir = base / f"iter_{iteration}"

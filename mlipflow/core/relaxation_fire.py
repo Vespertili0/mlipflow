@@ -26,54 +26,47 @@ def _run_autopara_wrappable(
     _autopara_per_item_info=None,
     **_opt_kwargs,
 ):
-    """runs a structure optimization. By default calculator properties will be stored in keys
-    prefixed with "last_op__optimize_", which may be overwritten by next operation.
+    """Run a structure optimisation.
+
+    By default calculator properties are stored in keys prefixed with
+    ``"last_op__optimize_"``, which may be overwritten by the next operation.
 
     Parameters
     ----------
-    atoms: list(Atoms)
-        input configs
-    calculator: Calculator / (Initialiser, args, kwargs)
-        ASE calculator or routine to call to create calculator
-    fmax: float, default 1e-3
-        force convergence tolerance
-    smax: float, default None
-        stress convergence tolerance, default from fmax
-    steps: int, default 1000
-        max number of steps
-    pressure: None / float / tuple
-        applied pressure distribution (GPa), as parsed by wfl.utils.pressure.sample_pressure()
-    stress_mask: None / list(bool)
-        mask for stress components to pass to variable-cell filter
-    keep_symmetry: bool, default True
-        constrain symmetry to maintain initial
-    traj_step_interval: int, default 1
-        if present, interval between trajectory snapshots
-    traj_subselect: "last_converged", default None
-        rule for sub-selecting configs from the full trajectory.
-        Currently implemented: "last_converged", which takes the last config, if converged.
-    skip_failures: bool, default True
-        just skip optimizations that raise an exception
-    results_prefix: str, default "last_op__optimize_"
-        prefix to info/arrays keys where calculator properties will be stored.
-        Will overwrite any other properties that start with same "<str>__", so that by
-        default only last op's properties will be stored.
-    verbose: bool, default False
-        verbose output
-        optimisation logs are not printed unless this is True
-    update_config_type: ["append" | "overwrite" | False], default "append"
-        whether/how to add at.info['optimize_config_type'] to at.info['config_type']
-    opt_kwargs
-        keyword arguments for PreconLBFGS
-    rng: numpy.random.Generator, default None
-        random number generator to use (needed for pressure sampling, initial temperature, or Langevin dynamics)
-    _autopara_per_item_info: dict
-        INTERNALLY used by autoparallelization framework to make runs reproducible (see
-        wfl.autoparallelize.autoparallelize() docs)
+    atoms : list of ase.Atoms
+        Input configurations.
+    calculator : Calculator or tuple
+        ASE calculator or pickle-safe ``(initialiser, args, kwargs)`` recipe.
+    fmax : float, default=1e-3
+        Force convergence tolerance (eV/A).
+    _smax : float or None, optional
+        Reserved stress convergence tolerance.
+    steps : int, default=1000
+        Maximum number of optimisation steps.
+    traj_step_interval : int, default=1
+        Interval between stored trajectory snapshots.
+    traj_subselect : {"last", "last_converged"} or None, optional
+        Rule for sub-selecting configurations from the full trajectory.
+    skip_failures : bool, default=True
+        Skip optimisations that raise an exception instead of aborting.
+    results_prefix : str, default="last_op__optimize_"
+        Prefix for ``atoms.info`` / ``atoms.arrays`` keys where calculator
+        properties are stored.
+    verbose : bool, default=False
+        If ``True``, write ASE optimiser logs to stdout.
+    update_config_type : {"append", "overwrite"} or bool, default="append"
+        Whether and how to add ``optimize_config_type`` to ``config_type``.
+    _rng : numpy.random.Generator or None, optional
+        Unused placeholder for autoparallelisation compatibility.
+    _autopara_per_item_info : dict or None, optional
+        Internally used by ``wfl`` autoparallelisation.
+    **_opt_kwargs : Any
+        Reserved extra keyword arguments.
 
     Returns
     -------
-        list(Atoms) trajectories
+    list of list of ase.Atoms
+        Optimisation trajectories (or sub-selected frames).
     """
     calculator = construct_calculator_picklesafe(calculator)
 
@@ -147,6 +140,40 @@ def _run_autopara_wrappable(
 
 
 def optimise(*args, **kwargs):
+    """Run autoparallelised geometry optimisations using ASE ``FIRE``.
+
+    Other Parameters
+    ----------------
+    inputs : ConfigSet or list of ase.Atoms
+        Input configurations to relax. Existing ASE constraints are preserved.
+    outputs : OutputSpec
+        Output specification receiving the relaxed structures or trajectories.
+    calculator : Calculator or tuple
+        ASE calculator or pickle-safe ``(cls, args, kwargs)`` recipe.
+    fmax : float, default=1e-3
+        Force convergence tolerance (eV/A).
+    steps : int, default=1000
+        Maximum number of FIRE optimisation steps.
+    traj_step_interval : int, default=1
+        Interval between stored trajectory frames.
+    traj_subselect : {"last", "last_converged"} or None, optional
+        Sub-selection rule applied after relaxation.
+    skip_failures : bool, default=True
+        If ``True``, skip optimisations that raise exceptions.
+    results_prefix : str, default="last_op__optimize_"
+        Prefix for saved calculator properties on output frames.
+    verbose : bool, default=False
+        If ``True``, write optimiser logs to stdout.
+    update_config_type : {"append", "overwrite"} or bool, default="append"
+        Whether and how to update ``atoms.info["config_type"]``.
+    autopara_info : AutoparaInfo or None, optional
+        Optional ``wfl`` autoparallelisation settings.
+
+    Returns
+    -------
+    ConfigSet
+        Relaxed configurations or optimisation trajectories.
+    """
     default_autopara_info = {"num_inputs_per_python_subprocess": 10}
 
     return autoparallelize(
@@ -166,19 +193,28 @@ autoparallelize_docstring(optimise, _run_autopara_wrappable, "Atoms")
 #    equispaced in some other kind of distance (e.g. SOAP)
 # also, should it also have max distance instead of number of samples?
 def subselect_from_traj(traj, subselect=None):
-    """Sub-selects configurations from trajectory.
+    """Sub-select configurations from an optimisation trajectory.
 
     Parameters
     ----------
-    subselect: int or string, default None
+    traj : list of ase.Atoms
+        Optimisation trajectory frames.
+    subselect : {"last", "last_converged"} or None, optional
+        Selection rule:
 
-        - None: full trajectory is returned
-        - int: (not implemented) how many samples to take from the trajectory.
-        - str: specific method
+        - ``None``: return the full trajectory.
+        - ``"last"``: return the final frame.
+        - ``"last_converged"``: return the final frame if converged, else ``None``.
 
-          - "last": returns [last_config]
-          - "last_converged": returns [last_config] if converged, or None if not.
+    Returns
+    -------
+    list of ase.Atoms or ase.Atoms or None
+        Full trajectory, selected final frame, or ``None`` when unconverged.
 
+    Raises
+    ------
+    RuntimeError
+        If ``subselect`` is not a supported rule.
     """
     if subselect is None:
         return traj

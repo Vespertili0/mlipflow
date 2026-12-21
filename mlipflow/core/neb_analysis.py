@@ -1,9 +1,9 @@
 """NEB trajectory analysis and standardised visualisation module.
 
-Provides :class:`NEBAnalysis` for parsing multi-pathway NEB XYZ trajectories,
-comparing results across computational methods (e.g., MACE vs DFT), and
-generating standardised matplotlib figures compatible with ``mlipflow``'s
-path-factory routing.
+Provides [`NEBAnalysis`][mlipflow.core.neb_analysis.NEBAnalysis] for parsing
+multi-pathway NEB XYZ trajectories, comparing results across computational methods
+(e.g. MACE vs DFT), and generating standardised matplotlib figures compatible with
+``mlipflow``'s path-factory routing.
 """
 
 from __future__ import annotations
@@ -28,23 +28,23 @@ logger = logging.getLogger(__name__)
 
 
 class NEBAnalysis:
-    """
-    A class to analyze and plot Nudged Elastic Band (NEB) trajectories.
+    """Analyse and plot Nudged Elastic Band (NEB) trajectories.
 
-    Allows for comparison between different computational methods (e.g., MACE, DFT)
+    Allows comparison between different computational methods (e.g. MACE, DFT)
     and overlaying multiple pathways extracted from a single XYZ trajectory,
     automatically grouped by their reaction species.
     """
 
     def __init__(self, images: list[Atoms], n_frames: int | None = None) -> None:
-        """
-        Initializes the NEBAnalysis class.
+        """Initialise the ``NEBAnalysis`` instance.
 
-        Args:
-            images (list): A list of ASE Atoms objects read from an xyz file.
-            n_frames (int, optional): The number of frames per NEB pathway.
-                If provided, the 'images' list will be split into multiple pathways.
-                If None, treats the entire 'images' list as a single pathway.
+        Parameters
+        ----------
+        images : list of ase.Atoms
+            ASE ``Atoms`` objects read from an XYZ trajectory file.
+        n_frames : int or None, optional
+            Number of frames per NEB pathway. If provided, ``images`` is split
+            into multiple pathways; if ``None``, treats all frames as one pathway.
         """
         self.images = images
         if n_frames is not None:
@@ -74,7 +74,7 @@ class NEBAnalysis:
     def from_file(
         cls, source: str | Path | ConfigSet, n_frames: int | None = None
     ) -> NEBAnalysis:
-        """Construct a :class:`NEBAnalysis` instance from a file path or ConfigSet.
+        """Construct a [`NEBAnalysis`][mlipflow.core.neb_analysis.NEBAnalysis] instance from a file path or ``ConfigSet``.
 
         Parameters
         ----------
@@ -84,7 +84,7 @@ class NEBAnalysis:
             - ``ConfigSet``: a ``wfl`` configset, converted to a list via
               ``list(source)``.
         n_frames : int, optional
-            Number of frames per NEB pathway. See :meth:`__init__` for details.
+            Number of frames per NEB pathway. See `__init__` for details.
 
         Returns
         -------
@@ -116,10 +116,27 @@ class NEBAnalysis:
         return cls(images=images, n_frames=n_frames)
 
     def get_force_components(self, images, prefix="MACE"):
-        """
-        Executes force calculations separated from the plotting logic.
-        Allows for quick analysis of force distributions in pathway-frames and endpoints
-        without needing to satisfy all conditions for reliable pathway plotting.
+        """Decompose active-atom forces into parallel and perpendicular components.
+
+        Separates force calculations from plotting so force distributions along
+        pathway frames and endpoints can be inspected directly.
+
+        Parameters
+        ----------
+        images : list of ase.Atoms
+            Ordered frames along a single NEB pathway (at least 3 images).
+        prefix : str, default="MACE"
+            Prefix for force array keys (reads ``f"{prefix}_forces"``).
+
+        Returns
+        -------
+        tuple[list[float], list[float], list[float]]
+            Tuple of ``(fmax_list, f_parallel_norms, f_perp_norms)``.
+
+        Raises
+        ------
+        ValueError
+            If fewer than 3 images are provided.
         """
         nim = len(images)
         if nim < 3:
@@ -186,9 +203,25 @@ class NEBAnalysis:
     def analyse_neb_force_decomposition(
         self, images, prefix="MACE", ax=None, x_coords=None, color=None
     ):
-        """
-        Analyzes an ASE NEB trajectory to decompose forces into components
-        parallel and perpendicular to the reaction path.
+        """Plot parallel, perpendicular, and maximum forces along an NEB pathway.
+
+        Parameters
+        ----------
+        images : list of ase.Atoms
+            Ordered frames along a single NEB pathway.
+        prefix : str, default="MACE"
+            Prefix for force array keys.
+        ax : matplotlib.axes.Axes or None, optional
+            Existing axes to draw onto. Creates a new figure if ``None``.
+        x_coords : Sequence of float or None, optional
+            Path coordinates for the x-axis. Defaults to image indices.
+        color : str or None, optional
+            Optional shared colour applied to all series for multi-method plots.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            Axes containing the force-decomposition plot.
         """
         # Execute the separate mathematical logic
         fmax_list, f_parallel_norms, f_perp_norms = self.get_force_components(
@@ -269,10 +302,7 @@ class NEBAnalysis:
         return ax
 
     def _prepare_force_fit(self, path, prefix):
-        """
-        Extracts positions, relative energies, and forces for a specific method prefix,
-        and prepares the force fit.
-        """
+        """Extract positions, relative energies, and forces for ``prefix`` and fit the NEB spline."""
         R = [at.positions for at in path]
         # Extract energies and make them relative to the first image (E[0] = 0)
         E = np.array([at.info[f"{prefix}_energy"] for at in path])
@@ -283,15 +313,40 @@ class NEBAnalysis:
         return fit_raw(E, F, R, A, pbc)
 
     def get_reaction_string(self, path_index):
-        """Helper function to get the reaction string for a specific path."""
+        """Return the ``"educt -> product"`` reaction string for a pathway.
+
+        Parameters
+        ----------
+        path_index : int
+            Index into ``self.paths``.
+
+        Returns
+        -------
+        str
+            Reaction label derived from the endpoint ``info["species"]`` tags.
+        """
         path = self.paths[path_index]
         educt = path[0].info.get("species", "Unknown")
         product = path[-1].info.get("species", "Unknown")
         return f"{educt} -> {product}"
 
     def get_barrier(self, path_index=0, prefix="DFT", fit=True):
-        """
-        Calculates the forward barrier, reverse barrier, and the reaction energy (dE).
+        """Calculate forward barrier, reverse barrier, and reaction energy (dE).
+
+        Parameters
+        ----------
+        path_index : int, default=0
+            Index into ``self.paths``.
+        prefix : str, default="DFT"
+            Method prefix for energy and force properties.
+        fit : bool, default=True
+            If ``True``, compute barriers from the interpolated force-fit spline;
+            otherwise use discrete image energies.
+
+        Returns
+        -------
+        tuple[float, float, float]
+            Tuple of ``(barrier_forward, barrier_reverse, delta_e)`` in eV.
         """
         forcefit = self._prepare_force_fit(self.paths[path_index], prefix)
         energies = forcefit.energies
@@ -381,8 +436,29 @@ class NEBAnalysis:
         show_uq: bool = True,
         allow_base_uq_fallback: bool = True,
     ):
-        """
-        Plots a single NEB band on a matplotlib axes object.
+        """Plot a single NEB energy profile and spline fit on a matplotlib axes object.
+
+        Parameters
+        ----------
+        path_index : int, default=0
+            Index into ``self.paths``.
+        prefix : str, default="DFT"
+            Method prefix for energy and force properties.
+        ax : matplotlib.axes.Axes or None, optional
+            Existing axes to draw onto. Creates a new figure if ``None``.
+        label : str or None, optional
+            Legend label prefix. Defaults to ``prefix``.
+        color : str or None, optional
+            Optional line and marker colour.
+        show_uq : bool, default=True
+            If ``True``, annotate discrete images with LLPR force-error bounds when present.
+        allow_base_uq_fallback : bool, default=True
+            Whether ``*D3`` prefixes may fall back to base ``*_max_uq`` metadata.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            Axes containing the plotted NEB band.
         """
         if ax is None:
             _fig, ax = plt.subplots()
@@ -437,9 +513,23 @@ class NEBAnalysis:
     def plot_comparison(
         self, path_index=0, prefixes=("MACE", "DFT"), ax=None, show_uq: bool = True
     ):
-        """
-        Plots the NEB path computed with multiple methods (e.g., MACE and DFT)
-        in the SAME diagram for direct comparison.
+        """Plot a single NEB pathway computed with multiple methods on the same axes.
+
+        Parameters
+        ----------
+        path_index : int, default=0
+            Index into ``self.paths``.
+        prefixes : tuple of str, default=("MACE", "DFT")
+            Method prefixes to overlay.
+        ax : matplotlib.axes.Axes or None, optional
+            Existing axes to draw onto. Creates a new figure if ``None``.
+        show_uq : bool, default=True
+            If ``True``, annotate images with LLPR force-error bounds when present.
+
+        Returns
+        -------
+        matplotlib.figure.Figure or matplotlib.axes.Axes
+            Parent figure if available, otherwise the axes object.
         """
         if ax is None:
             _fig, ax = plt.subplots(figsize=(8, 6))
@@ -468,14 +558,20 @@ class NEBAnalysis:
         return ax
 
     def plot_multiple_pathways(self, prefixes=("MACE", "DFT")):
-        """
-        Overlays multiple pathway calculations, grouped dynamically by reaction.
-        Generates a separate figure for each reaction (Educt -> Product).
-        Sorts pathways within each reaction by barrier, rendering higher-barrier paths
-        as lighter gradients and highlighting the Minimum Energy Pathway (MEP).
+        """Overlay multiple pathway calculations grouped dynamically by reaction.
 
-        Returns:
-            dict: A dictionary mapping reaction strings to (Figure, Axes) tuples.
+        Generates a separate figure for each reaction (educt to product), sorting
+        pathways by forward barrier and highlighting the Minimum Energy Pathway (MEP).
+
+        Parameters
+        ----------
+        prefixes : tuple of str, default=("MACE", "DFT")
+            Method prefixes to display as side-by-side panels.
+
+        Returns
+        -------
+        dict
+            Dictionary mapping reaction strings to ``(Figure, Axes)`` tuples.
         """
         n_prefixes = len(prefixes)
         cmap_names = ["Blues", "Reds", "Greens", "Purples", "Oranges"]
@@ -563,17 +659,30 @@ class NEBAnalysis:
         show_uq: bool = True,
         force_tol_eVA: float | None = None,
     ):
-        """
-        Plots a comprehensive comparison for the Minimum Energy Pathway (MEP) of each reaction.
+        """Plot a comprehensive comparison for the Minimum Energy Pathway (MEP) of each reaction.
 
         When ``show_uq=True`` and at least one requested prefix carries per-image
         ``max_uq`` metadata on the MEP path, renders a 3-panel shared-x figure
         (Energy, Force Decomposition, LLPR Uncertainty). Otherwise preserves the
-        legacy 2-panel layout (Energy, Force Decomposition).
-        Note: plot_multiple_pathways() must be called first to populate the MEP indices.
+        2-panel layout (Energy, Force Decomposition).
 
-        Returns:
-            dict: A dictionary mapping reaction strings to Figure objects.
+        Notes
+        -----
+        ``plot_multiple_pathways()`` must be called first to populate ``self.mep_indices``.
+
+        Parameters
+        ----------
+        prefixes : tuple of str, default=("MACE", "DFT")
+            Method prefixes to overlay.
+        show_uq : bool, default=True
+            If ``True``, add an LLPR uncertainty panel when ``max_uq`` data is present.
+        force_tol_eVA : float or None, optional
+            Optional horizontal tolerance line drawn on the UQ panel (eV/A).
+
+        Returns
+        -------
+        dict
+            Dictionary mapping reaction strings to ``Figure`` objects.
         """
         if not hasattr(self, "mep_indices") or not self.mep_indices:
             raise ValueError(
@@ -712,13 +821,20 @@ class NEBAnalysis:
         return mep_figures
 
     def plot_fmax_distribution(self, prefixes=("MACE", "DFT")):
-        """
-        Analyzes and plots the fmax distribution of all frames across all pathways for each prefix.
-        Generates a two-panel figure showing the fmax distribution for path endpoints
-        and pathway-frames (intermediates) separately.
+        """Analyse and plot the ``fmax`` distribution across all pathways for each prefix.
 
-        Returns:
-            tuple: (Figure, Axes) of the generated plot.
+        Generates a two-panel histogram comparing endpoint images against
+        intermediate pathway frames.
+
+        Parameters
+        ----------
+        prefixes : tuple of str, default=("MACE", "DFT")
+            Method prefixes to include in the histograms.
+
+        Returns
+        -------
+        tuple
+            Pair of ``(Figure, Axes)`` for the generated plot.
         """
         fmax_endpoints = {prefix: [] for prefix in prefixes}
         fmax_pathway = {prefix: [] for prefix in prefixes}
@@ -795,9 +911,11 @@ class NEBAnalysis:
     ) -> dict[str, list[str]]:
         """Run all plot methods and save outputs to ``output_dir``.
 
-        Calls :meth:`plot_multiple_pathways`, :meth:`plot_mep_pathways`, and
-        :meth:`plot_fmax_distribution` in sequence, saving each figure to disk
-        using deterministic filenames derived from the reaction string.
+        Calls [`plot_multiple_pathways`][mlipflow.core.neb_analysis.NEBAnalysis.plot_multiple_pathways],
+        [`plot_mep_pathways`][mlipflow.core.neb_analysis.NEBAnalysis.plot_mep_pathways], and
+        [`plot_fmax_distribution`][mlipflow.core.neb_analysis.NEBAnalysis.plot_fmax_distribution]
+        in sequence, saving each figure to disk using deterministic filenames
+        derived from the reaction string.
 
         Parameters
         ----------

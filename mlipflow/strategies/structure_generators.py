@@ -25,14 +25,26 @@ logger = logging.getLogger(__name__)
 
 # Base Strategy class for structure generator approach
 class StructureGenStrategy(ABC):
+    """Abstract base class for structure generation strategies.
+
+    Attributes
+    ----------
+    calc_prefix : str
+        Short identifier prefix for the generation method (e.g. ``"md"``,
+        ``"opt"``, ``"neb"``).
+    params : dict
+        Strategy-specific keyword arguments forwarded to the underlying generator.
+    """
+
     def __init__(self) -> None:
+        """Initialise the ``StructureGenStrategy``."""
         super().__init__()
         self.calc_prefix = "base"
         self.params = {}
 
     @abstractmethod
     def generate_new_structures(self):
-        pass
+        """Generate new atomic configurations using the configured strategy."""
 
 
 def _validate_md_uq_bound(calculator, uq_key: str) -> None:
@@ -44,7 +56,7 @@ def _validate_md_uq_bound(calculator, uq_key: str) -> None:
         Calculator recipe ``(class, args, kwargs)`` as built by ``MACEModel.get_calculator``.
     uq_key : str
         ``atoms.info`` key the abort criterion reads; mapped to ``p90_delta`` or
-        ``primary_delta`` via :func:`uq_key_to_delta_field`.
+        ``primary_delta`` via [`uq_key_to_delta_field`][mlipflow.adapters.wflio.uq_key_to_delta_field].
 
     Raises
     ------
@@ -97,6 +109,24 @@ def _validate_md_uq_bound(calculator, uq_key: str) -> None:
 
 # Strategy using MD as generator
 class MDGen(StructureGenStrategy):
+    """Molecular dynamics structure generation strategy using NVT MD.
+
+    Attributes
+    ----------
+    uncertainty_thrs : float
+        Maximum allowed absolute force component (eV/A) before aborting MD.
+    n_failed_steps : int
+        Consecutive failed steps required to trigger an MD abort.
+    uq_threshold : float or None
+        Optional maximum allowed calibrated LLPR uncertainty bound (eV/A).
+    uq_key : str
+        ``atoms.info`` key read for LLPR uncertainty gating.
+    params : dict
+        Keyword arguments forwarded to ``mlipflow.core.md_nvt.md``.
+    calc_prefix : str
+        Always ``"md"``.
+    """
+
     def __init__(
         self,
         uncertainty_thrs,
@@ -105,6 +135,22 @@ class MDGen(StructureGenStrategy):
         uq_threshold: float | None = None,
         uq_key: str = "MACE_max_uq_p90",
     ) -> None:
+        """Initialise the ``MDGen`` strategy.
+
+        Parameters
+        ----------
+        uncertainty_thrs : float
+            Maximum allowed absolute force component (eV/A) for abort checking.
+        n_failed_steps : int, default=10
+            Number of consecutive failed steps required to abort an MD trajectory.
+        params : dict or None, optional
+            MD parameters forwarded to ``md`` (defaults to ``steps=500``, ``dt=1``,
+            ``temperature=300.0``, ``traj_step_interval=1``).
+        uq_threshold : float or None, optional
+            Optional maximum allowed calibrated LLPR worst-atom bound (eV/A).
+        uq_key : str, default="MACE_max_uq_p90"
+            ``atoms.info`` key checked when ``uq_threshold`` is set.
+        """
         if params is None:
             params = {
                 "steps": 500,
@@ -128,16 +174,25 @@ class MDGen(StructureGenStrategy):
         traj_select_after_func=None,
         remote_info=None,
     ) -> None:
-        """
-        Generates new configs via the wfl.generate_configs.md sample function.
+        """Generate new configurations via ``mlipflow.core.md_nvt.md``.
 
         Parameters
         ----------
-        md.sample runs an MD and samples structures based on dt and steps,
-        Next step is implementing furthest point sampling
-        (Check md.py file in wfl -> generate_configs for details)
-        parameters to set MD can be defined as arguments
-        (NPT/NVT, temp, pressure, etc)
+        in_file : str or list of Atoms or ConfigSet
+            Input starting configurations for MD trajectories.
+        out_file : str or OutputSpec
+            Output destination for sampled trajectory configurations.
+        calculator : tuple or Calculator
+            ASE calculator or pickle-safe ``(cls, args, kwargs)`` recipe.
+        traj_select_after_func : callable or None, optional
+            Optional callback applied to each completed trajectory to select frames.
+        remote_info : RemoteInfo or None, optional
+            Optional ``wfl`` remote execution configuration.
+
+        Raises
+        ------
+        ValueError
+            If ``uq_threshold`` is set but the calculator cannot supply ``uq_key``.
         """
         in_config = ConfigSet(in_file)
         out_config = OutputSpec(out_file)
@@ -187,7 +242,29 @@ class MDGen(StructureGenStrategy):
 
 # Strategy using optimisation as generator
 class OPTGen(StructureGenStrategy):
+    """Geometry optimisation structure generation strategy using ASE FIRE.
+
+    Attributes
+    ----------
+    traj_subselect : str or None
+        Rule passed to ``subselect_from_traj`` (e.g. ``"last"`` or ``"last_converged"``).
+    params : dict
+        Keyword arguments forwarded to ``mlipflow.core.relaxation_fire.optimise``.
+    calc_prefix : str
+        Always ``"opt"``.
+    """
+
     def __init__(self, traj_subselect="last", params=None) -> None:
+        """Initialise the ``OPTGen`` strategy.
+
+        Parameters
+        ----------
+        traj_subselect : str or None, default="last"
+            Sub-selection rule applied to each optimisation trajectory.
+        params : dict or None, optional
+            Optimisation parameters forwarded to ``optimise`` (defaults to
+            ``fmax=0.005``, ``steps=250``).
+        """
         if params is None:
             params = {"fmax": 0.005, "steps": 250}
         super().__init__()
@@ -198,24 +275,21 @@ class OPTGen(StructureGenStrategy):
     def generate_new_structures(
         self, in_file, out_file, calculator, remote_info=None
     ) -> None:
-        """
-        Generates new configs via the wfl.generate_configs.optimize run function.
+        """Relax input configurations via ``mlipflow.core.relaxation_fire.optimise``.
+
+        Any constraints (such as fixed slab atoms) must already be attached to the
+        input structures.
 
         Parameters
         ----------
-        in_file:  list
-            list of configs to be relaxed.
-            #IMPORTANT: Constraints, such as fixed atoms need to be set previously
-        out_file: str
-            file in which the relaxation trajectories will be stored
-        calculator: ase-calculator object
-            calculator to be used for the relaxation
-        remote_info: wfl-RemoteInfo object, optional
-
-        **kwargs:
-        In general: kwargs for the run function, the two "main" ones:
-            "fmax": float, the force convergence criteria for the relaxation
-            "steps": int, maximum permissible number of steps during the relaxation
+        in_file : str or list of Atoms or ConfigSet
+            Configurations to be relaxed.
+        out_file : str or OutputSpec
+            Destination file in which the relaxation trajectories are stored.
+        calculator : tuple or Calculator
+            ASE calculator or pickle-safe ``(cls, args, kwargs)`` recipe.
+        remote_info : RemoteInfo or None, optional
+            Optional ``wfl`` remote execution configuration.
         """
         in_config = ConfigSet(in_file)
         out_config = OutputSpec(out_file)
@@ -250,7 +324,33 @@ class OPTGen(StructureGenStrategy):
 
 # Strategy using CI-NEB as generator
 class NEBGen(StructureGenStrategy):
+    """Climbing-Image Nudged Elastic Band (CI-NEB) structure generation strategy.
+
+    Attributes
+    ----------
+    traj_subselect : str or None
+        Rule for sub-selecting configurations from each NEB trajectory.
+    params : dict
+        Keyword arguments forwarded to ``wfl.generate.neb.NEB``.
+    n_images : int
+        Number of frames per band when grouping flat input sequences.
+    calc_prefix : str
+        Always ``"neb"``.
+    """
+
     def __init__(self, traj_subselect="last", params=None, n_images=9) -> None:
+        """Initialise the ``NEBGen`` strategy.
+
+        Parameters
+        ----------
+        traj_subselect : str or None, default="last"
+            Sub-selection rule applied to each NEB trajectory.
+        params : dict or None, optional
+            NEB parameters forwarded to ``wfl.generate.neb.NEB`` (defaults to
+            ``fmax=0.05``, ``steps=250``).
+        n_images : int, default=9
+            Number of images per NEB band in the flattened input sequence.
+        """
         if params is None:
             params = {"fmax": 0.05, "steps": 250}
         super().__init__()
@@ -262,20 +362,18 @@ class NEBGen(StructureGenStrategy):
     def generate_new_structures(
         self, in_file, out_file, calculator, remote_info=None
     ) -> None:
-        """
-        Generates new configs via the wfl.generate.neb.NEB run function.
+        """Generate new configurations via ``wfl.generate.neb.NEB``.
 
         Parameters
         ----------
-        in_file:  list/ConfigSet
-            list of configs (bands) to be relaxed.
-        out_file: str
-            file in which the relaxation trajectories will be stored
-        calculator: ase-calculator object
-        remote_info: wfl-RemoteInfo object, optional
-
-        **kwargs:
-        neb_params will be passed as kwargs
+        in_file : str or list of Atoms or ConfigSet
+            Flattened sequence of NEB band frames, grouped in chunks of ``self.n_images``.
+        out_file : str or OutputSpec
+            Destination file in which the NEB relaxation trajectories are stored.
+        calculator : tuple or Calculator
+            ASE calculator or pickle-safe ``(cls, args, kwargs)`` recipe.
+        remote_info : RemoteInfo or None, optional
+            Optional ``wfl`` remote execution configuration.
         """
         in_config = list(ConfigSet(in_file))
         n_configs = len(in_config)
