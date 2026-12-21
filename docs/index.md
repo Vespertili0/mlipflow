@@ -1,4 +1,10 @@
-# mlipflow
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="mlipflow" src="assets/logo-light.svg" width="320">
+  </picture>
+</p>
 
 **Automating Reaction Pathway Exploration with Machine-Learned Interatomic Potentials (MLIPs)**
 
@@ -29,29 +35,19 @@ Traditional catalysis pathway discovery faces three recurring constraints that `
 - **PyTorch** (CPU build works for offline tests and LLPR scoring; CUDA GPU recommended for MACE training).
 - **Optional HPC / DFT tools:** Quantum ESPRESSO (`pw.x`) on `PATH` and `expyre` configured for remote Slurm/PBS submission.
 
-### Using `uv` (recommended)
-
-```bash
-git clone https://github.com/Vespertili0/mlipflow.git
-cd mlipflow
-
-uv venv .venv --python 3.12
-source .venv/bin/activate
-
-# Editable install with development or documentation extras
-uv pip install -e ".[dev]"
-uv pip install -e ".[docs]"
-```
-
 ### Using `pip`
 
 ```bash
 # Install directly from GitHub
 pip install git+https://github.com/Vespertili0/mlipflow.git
 
-# Or install a local checkout with optional extras
-pip install -e ".[dev,docs]"
+# Or install a local checkout in editable mode
+git clone https://github.com/Vespertili0/mlipflow.git
+cd mlipflow
+pip install -e .
 ```
+
+For development (tests and linting), install with `pip install -e ".[dev]"`. Contributors who need to build or preview this documentation site locally can install the optional docs dependencies with `pip install -e ".[docs]"` and run `mkdocs serve`.
 
 For CUDA-enabled MACE training, install the matching PyTorch wheel from the [PyTorch installation guide](https://pytorch.org/get-started/locally/) before installing `mlipflow`.
 
