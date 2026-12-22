@@ -171,7 +171,9 @@ def train_new_mlip_model(state: ActiveLearningFlow) -> ActiveLearningFlow:
             new_training_data.append(path)
 
     # Accumulate held-out dft_test paths without empty files or leaking into training_data
-    new_test_data = list(state.get("test_data", []))
+    new_test_data = _as_path_list(
+        state.get("test_data") or ensemble_state.get("last_test_configs")
+    )
     for path in _as_path_list(state["ensemble_state"].get("outfile")):
         if Path(path).exists() and Path(path).stat().st_size == 0:
             logger.warning("Skipping empty test split file: %s", path)

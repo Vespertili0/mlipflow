@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-    <img alt="mlipflow" src="assets/logo-light.svg" width="320">
+    <img alt="mlipflow" src="docs/assets/logo-light.svg" width="320">
   </picture>
 </p>
 

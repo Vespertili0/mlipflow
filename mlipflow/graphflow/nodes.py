@@ -892,7 +892,7 @@ def run_mace_fit(state: EnsembleState) -> EnsembleState:
     ):
         result["model_file"] = model_file
     else:
-        result.pop("model_file", None)
+        result["model_file"] = None
     return result
 
 

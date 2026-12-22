@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import expyre
 import numpy as np
+from ase.constraints import FixAtoms
 from expyre.resources import Resources
 from wfl.autoparallelize import RemoteInfo
 from wfl.configset import ConfigSet
@@ -81,7 +82,10 @@ def count_configs(configs: Any) -> int:
 
 
 def get_fixed_atom_mask(atoms: Atoms) -> np.ndarray:
-    """Return a boolean mask of length ``len(atoms)`` marking constrained atoms.
+    """Return a boolean mask of length ``len(atoms)`` marking fully fixed atoms.
+
+    Only atoms constrained by ASE ``FixAtoms`` are marked ``True``;
+    bond-constrained and partially constrained atoms remain ``False``.
 
     Parameters
     ----------
@@ -95,9 +99,7 @@ def get_fixed_atom_mask(atoms: Atoms) -> np.ndarray:
     """
     fixed_mask = np.zeros(len(atoms), dtype=bool)
     for constraint in atoms.constraints:
-        if hasattr(constraint, "index"):
-            fixed_mask[constraint.index] = True
-        elif hasattr(constraint, "get_indices"):
+        if isinstance(constraint, FixAtoms):
             fixed_mask[constraint.get_indices()] = True
     return fixed_mask
 
