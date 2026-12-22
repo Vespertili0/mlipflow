@@ -1,26 +1,126 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import expyre
 import numpy as np
+from ase.constraints import FixAtoms
 from expyre.resources import Resources
 from wfl.autoparallelize import RemoteInfo
+from wfl.configset import ConfigSet
+
+if TYPE_CHECKING:
+    from ase import Atoms
 
 expyre.config.init(root_dir=str(Path.cwd()))
 
 
-def find_robust_elbow(distances: list[float], start_idx: int = 20) -> int:
+def _as_path_list(value: str | list[str] | None) -> list[str]:
+    """Normalize an optional file path or list of file paths to a list of strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+def _count_xyz_frames(path: str | Path) -> int | None:
+    """Count frames in an extxyz/xyz file without instantiating ``Atoms`` objects."""
+    p = Path(path)
+    if p.suffix.lower() not in {".xyz", ".extxyz"} or not p.exists():
+        return None
+    if p.stat().st_size == 0:
+        return 0
+    count = 0
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                n_atoms = int(stripped)
+                if sum(1 for _ in islice(fh, n_atoms + 1)) < n_atoms + 1:
+                    return None
+                count += 1
+    except (ValueError, OSError):
+        return None
+    return count
+
+
+def count_configs(configs: Any) -> int:
+    """Count configurations in a path, path sequence, ``Atoms`` list, or ``ConfigSet``.
+
+    Parameters
+    ----------
+    configs : str or Path or Sequence or ConfigSet
+        Input configuration source to count.
+
+    Returns
+    -------
+    int
+        Number of atomic configurations found.
     """
-    Identifies the 'Elbow' or 'Knee' of the distance curve to determine the optimal number of samples.
+    if isinstance(configs, str | Path):
+        fast = _count_xyz_frames(configs)
+        if fast is not None:
+            return fast
+        return len(list(ConfigSet(str(configs))))
+    if isinstance(configs, list | tuple):
+        if not configs:
+            return 0
+        if all(isinstance(item, str | Path) for item in configs):
+            total = 0
+            for item in configs:
+                fast = _count_xyz_frames(item)
+                total += fast if fast is not None else len(list(ConfigSet(str(item))))
+            return total
+        return len(configs)
+    return len(list(ConfigSet(configs)))
 
-    Args:
-        distances: List of distances from FPS.
-        start_idx: Index to start looking for the elbow (to avoid initial sharp drop).
 
-    Returns:
-        The optimal number of samples (index + 1).
+def get_fixed_atom_mask(atoms: Atoms) -> np.ndarray:
+    """Return a boolean mask of length ``len(atoms)`` marking fully fixed atoms.
+
+    Only atoms constrained by ASE ``FixAtoms`` are marked ``True``;
+    bond-constrained and partially constrained atoms remain ``False``.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms
+        Atomic configuration to inspect for ASE constraints.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of shape ``(len(atoms),)`` where ``True`` marks fixed atoms.
+    """
+    fixed_mask = np.zeros(len(atoms), dtype=bool)
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            fixed_mask[constraint.get_indices()] = True
+    return fixed_mask
+
+
+def find_robust_elbow(distances: list[float], start_idx: int = 20) -> int:
+    """Identify the elbow (knee) of an FPS distance curve.
+
+    Determines an optimal number of samples by normalising the truncated curve
+    and applying the Kneedle maximum-distance criterion.
+
+    Parameters
+    ----------
+    distances : list of float
+        Distances recorded during Farthest Point Sampling (FPS).
+    start_idx : int, default=20
+        Index from which to search for the elbow, skipping the initial sharp drop.
+
+    Returns
+    -------
+    int
+        Optimal number of samples (elbow index + 1).
     """
     # 1. Convert to numpy array for vector math
     y_full = np.array(distances)
@@ -58,14 +158,17 @@ def find_robust_elbow(distances: list[float], start_idx: int = 20) -> int:
 
 
 def time_str_to_seconds(time_str: str) -> int:
-    """
-    Convert a time string in format HH:MM:SS to seconds.
+    """Convert a time string in ``HH:MM:SS`` format to seconds.
 
-    Args:
-        time_str (str): Time string in format "HH:MM:SS".
+    Parameters
+    ----------
+    time_str : str
+        Time string in format ``"HH:MM:SS"``.
 
-    Returns:
-        int: Total seconds.
+    Returns
+    -------
+    int
+        Total duration in seconds.
     """
     t = datetime.strptime(time_str, "%H:%M:%S").replace(tzinfo=timezone.utc)
     return t.hour * 3600 + t.minute * 60 + t.second
@@ -84,23 +187,37 @@ def prepare_remote(
     output_files: list[str] | None = None,
     sys_name: str = "local",
 ) -> RemoteInfo:
-    """
-    Prepare the remote info for the job submission.
+    """Prepare a ``wfl`` ``RemoteInfo`` object for job submission.
 
-    Args:
-        max_time (int | str): Maximum time for the job in seconds or "HH:MM:SS" string.
-        n_cores (int): Number of cores to use.
-        num_inputs_per_queued_job (int): Number of inputs per queued job.
-        job_name (str): Name of the job.
-        env_vars (list[str]): List of environment variables to set.
-        pre_cmds (list[str]): List of commands to run before the job.
-        post_cmds (list[str]): List of commands to run after the job.
-        input_files (list[str]): List of input files for the job.
-        output_files (list[str]): List of output files for the job.
-        sys_name (str): Name of the system to use as defined in expyre-config.
+    Parameters
+    ----------
+    max_time : int or str
+        Maximum walltime for the job in seconds or ``"HH:MM:SS"`` format.
+    n_cores : int
+        Number of CPU cores to request.
+    num_inputs_per_queued_job : int
+        Number of inputs bundled per queued job.
+    job_name : str
+        Name of the submitted job.
+    max_mem_tot : str, default="32GB"
+        Total memory requested per job.
+    env_vars : list of str or None, optional
+        Environment variables to export for the job.
+    pre_cmds : list of str or None, optional
+        Shell commands to execute before the job.
+    post_cmds : list of str or None, optional
+        Shell commands to execute after the job.
+    input_files : list of str or None, optional
+        Input files to stage for the job.
+    output_files : list of str or None, optional
+        Output files to retrieve after the job.
+    sys_name : str, default="local"
+        System name as defined in ``expyre`` configuration.
 
-    Returns:
-        wfl.autoparallelize.RemoteInfo: The configured RemoteInfo object.
+    Returns
+    -------
+    wfl.autoparallelize.RemoteInfo
+        Configured ``RemoteInfo`` instance.
     """
     if output_files is None:
         output_files = []

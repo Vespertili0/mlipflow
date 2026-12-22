@@ -15,24 +15,41 @@ from wfl.select.by_descriptor import (
 )
 from wfl.select.flat_histogram import biased_select_conf
 
-from mlipflow.data import setup_logging
 from mlipflow.utils import find_robust_elbow
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
 class ConfigurationSelector:
+    """Two-stage descriptor-based configuration selector (CUR, histogram, and FPS).
+
+    Attributes
+    ----------
+    inputs : ConfigSet
+        Input configuration pool.
+    output_prefix : str
+        Prefix for output XYZ and diagnostic plot files.
+    rng : numpy.random.Generator
+        Random number generator used for stochastic sampling.
+    global_desc : list or ConfigSet or None
+        Configurations populated with global averaged descriptors.
+    desc_key : str
+        Key under which descriptors are stored in ``atoms.info``.
+    """
+
     def __init__(
         self, inputs: ConfigSet | list[Any], output_prefix: str, seed: int = 10
     ):
-        """
-        Initialises the ConfigurationSelector.
+        """Initialise the ``ConfigurationSelector``.
 
-        Args:
-            inputs: Input configurations (ConfigSet or list of Atoms).
-            output_prefix: Prefix for output files.
-            seed: Random seed for reproducibility.
+        Parameters
+        ----------
+        inputs : ConfigSet or list of ase.Atoms
+            Input configurations.
+        output_prefix : str
+            Prefix for output files.
+        seed : int, default=10
+            Random seed for reproducibility.
         """
         self.inputs = ConfigSet(inputs)
         self.output_prefix = output_prefix
@@ -50,16 +67,21 @@ class ConfigurationSelector:
     def calculate_global_descriptors(
         self, descs: list[str], key: str = "SOAP", write_xyz: bool = False
     ) -> ConfigSet:
-        """
-        Calculates global descriptors (e.g., SOAP) for the input configurations.
+        """Calculate global averaged descriptors (e.g. SOAP) for input configurations.
 
-        Args:
-            descs: List of descriptor strings (e.g., used by quippy).
-            key: Key to store the descriptors in atoms.info/arrays.
-            write_xyz: Whether to write the descriptors to an XYZ file.
+        Parameters
+        ----------
+        descs : list of str
+            Descriptor specification strings passed to ``quippy``.
+        key : str, default="SOAP"
+            Key to store the descriptors in ``atoms.info`` / ``atoms.arrays``.
+        write_xyz : bool, default=False
+            Whether to write the global descriptors to an XYZ file.
 
-        Returns:
-            ConfigSet containing the configurations with calculated global descriptors.
+        Returns
+        -------
+        ConfigSet or list of ase.Atoms
+            Configurations with calculated global descriptors.
         """
         self.desc_key = key
 
@@ -109,24 +131,35 @@ class ConfigurationSelector:
         O_N_sq: bool = False,
         _verbose: bool = False,
     ) -> tuple[ConfigSet, list[float]]:
-        """
-        Full-feature Farthest Point Sampling (FPS) that captures distances while supporting all original WFL variables.
-        Refactored as a method of the class.
+        """Run Farthest Point Sampling (FPS) while recording minimum distances.
 
-        Args:
-            inputs: Input configurations.
-            outputs: Output specification.
-            num: Number of configurations to select.
-            at_descs: Pre-calculated descriptors (optional).
-            at_descs_info_key: Key in atoms.info where descriptors are stored.
-            keep_descriptor_info: Whether to keep descriptor info in selected configs.
-            exclude_list: List of indices to exclude from selection.
-            prev_selected_descs:  Descriptors of previously selected configurations (to seed FPS).
-            O_N_sq: Use O(N^2) algorithm (default False).
-            verbose: Verbosity flag.
+        Parameters
+        ----------
+        inputs : ConfigSet
+            Input configurations.
+        outputs : OutputSpec
+            Output specification receiving the selected configurations.
+        num : int
+            Number of configurations to select.
+        at_descs : np.ndarray or None, optional
+            Pre-calculated descriptor array.
+        at_descs_info_key : str or None, optional
+            Key in ``atoms.info`` where descriptors are stored.
+        keep_descriptor_info : bool, default=True
+            Whether to retain descriptor vectors in selected configurations.
+        exclude_list : list of int or None, optional
+            Indices excluded from selection.
+        prev_selected_descs : list or np.ndarray or None, optional
+            Descriptors of previously selected configurations used to seed FPS.
+        O_N_sq : bool, default=False
+            Whether to use the full ``O(N^2)`` similarity matrix path.
+        _verbose : bool, default=False
+            Reserved verbosity flag.
 
-        Returns:
-            Tuple containing the selected configurations (ConfigSet) and a list of minimum distances.
+        Returns
+        -------
+        tuple[ConfigSet, list[float]]
+            Tuple of ``(selected_configs, min_distances)``.
         """
         if outputs.all_written():
             return outputs.to_ConfigSet(), []
@@ -160,32 +193,28 @@ class ConfigurationSelector:
         if O_N_sq:
             if prev_selected_descs is not None and len(prev_selected_descs) > 0:
                 lhs = np.vstack([prev_selected_descs, at_descs.T])
-                prev_selected = list(range(len(prev_selected_descs)))
+                n_prev = len(prev_selected_descs)
             else:
                 lhs = at_descs.T
-                prev_selected = []
+                n_prev = 0
 
             similarities = np.matmul(lhs, at_descs)
             similarities[:, exclude_ind_list] = max_similarity + 1.0
 
-            if len(prev_selected) == 0:
+            if n_prev == 0:
                 p = np.ones(similarities.shape[1])
                 p[exclude_ind_list] = 0.0
                 p /= np.sum(p)
-                selected_indices = [self.rng.choice(range(similarities.shape[1]), p=p)]
-                similarities[:, selected_indices[-1]] = max_similarity + 1.0
+                first_idx = self.rng.choice(range(similarities.shape[1]), p=p)
+                selected_indices = [first_idx]
+                sims_to_nearest = similarities[first_idx].copy()
+                sims_to_nearest[first_idx] = max_similarity + 1.0
                 min_distances.append(0.0)
             else:
                 selected_indices = []
+                sims_to_nearest = np.max(similarities[:n_prev], axis=0)
 
             while len(selected_indices) < num:
-                sims_to_nearest = np.max(
-                    similarities[
-                        prev_selected
-                        + [s + len(prev_selected) for s in selected_indices]
-                    ],
-                    axis=0,
-                )
                 farthest_available = np.argmin(sims_to_nearest)
 
                 # Distance capture
@@ -193,28 +222,32 @@ class ConfigurationSelector:
                 min_distances.append(np.sqrt(2.0 * val) if val > 0 else 0.0)
 
                 selected_indices.append(farthest_available)
-                similarities[:, selected_indices[-1]] = max_similarity + 1.0
+                if len(selected_indices) < num:
+                    np.maximum(
+                        sims_to_nearest,
+                        similarities[farthest_available + n_prev],
+                        out=sims_to_nearest,
+                    )
+                    sims_to_nearest[farthest_available] = max_similarity + 1.0
 
         # --- BLOCK: Memory-Efficient Path ---
         else:
             if prev_selected_descs is not None and len(prev_selected_descs) > 0:
                 selected_indices = []
-                similarities_arr = prev_selected_descs @ at_descs
+                sims_to_nearest = np.max(prev_selected_descs @ at_descs, axis=0)
             else:
                 p = np.ones(at_descs.shape[1])
                 p[exclude_ind_list] = 0.0
                 p /= np.sum(p)
-                selected_indices = [self.rng.choice(range(at_descs.shape[1]), p=p)]
-                similarities_arr = np.asarray(
-                    [at_descs[:, selected_indices[-1]].T @ at_descs]
-                )
-                similarities_arr[:, selected_indices[-1]] = max_similarity
+                first_idx = self.rng.choice(range(at_descs.shape[1]), p=p)
+                selected_indices = [first_idx]
+                sims_to_nearest = (at_descs[:, first_idx].T @ at_descs).copy()
+                sims_to_nearest[first_idx] = max_similarity
                 min_distances.append(0.0)
 
-            similarities_arr[:, exclude_ind_list] = max_similarity
+            sims_to_nearest[exclude_ind_list] = max_similarity
 
             while len(selected_indices) < num:
-                sims_to_nearest = np.max(similarities_arr, axis=0)
                 farthest_available = np.argmin(sims_to_nearest)
 
                 # Distance capture
@@ -222,10 +255,11 @@ class ConfigurationSelector:
                 min_distances.append(np.sqrt(2.0 * val) if val > 0 else 0.0)
 
                 selected_indices.append(farthest_available)
-                similarity_row = at_descs[:, selected_indices[-1]].T @ at_descs
-                similarity_row[exclude_ind_list] = max_similarity
-                similarities_arr = np.vstack([similarities_arr, similarity_row])
-                similarities_arr[:, selected_indices[-1]] = max_similarity
+                if len(selected_indices) < num:
+                    similarity_row = at_descs[:, farthest_available].T @ at_descs
+                    np.maximum(sims_to_nearest, similarity_row, out=sims_to_nearest)
+                    sims_to_nearest[exclude_ind_list] = max_similarity
+                    sims_to_nearest[farthest_available] = max_similarity
 
         write_selected_and_clean(
             inputs, outputs, selected_indices, at_descs_info_key, keep_descriptor_info
@@ -234,17 +268,21 @@ class ConfigurationSelector:
         return outputs.to_ConfigSet(), min_distances
 
     def select_by_cur(self, num: int, inputs: ConfigSet | None = None, **kwargs) -> Any:
-        """
-        Selects configurations using CUR decomposition.
+        """Select configurations using CUR decomposition.
 
-        Args:
-            num: Number of configurations to select.
-            inputs: Input configurations (defaults to self.global_desc).
-            **kwargs: Additional arguments passed to `wfl.select.by_descriptor.CUR_conf_global`.
-                      Supported args: at_descs, at_descs_info_key, kernel_exp, stochastic, rng,
-                      keep_descriptor_info, exclude_list, center, leverage_score_key.
+        Parameters
+        ----------
+        num : int
+            Number of configurations to select.
+        inputs : ConfigSet or None, optional
+            Input configurations. Defaults to ``self.global_desc``.
+        **kwargs : Any
+            Additional keyword arguments forwarded to
+            ``wfl.select.by_descriptor.CUR_conf_global``.
 
-        Returns:
+        Returns
+        -------
+        ConfigSet
             Selected configurations.
         """
         self._ensure_descriptors_calculated()
@@ -261,17 +299,23 @@ class ConfigurationSelector:
     def select_by_histogram(
         self, num: int, info_field: str, inputs: ConfigSet | None = None, **kwargs
     ) -> Any:
-        """
-        Selects configurations based on a flat histogram of a specific info field.
+        """Select configurations based on a flat histogram of an ``atoms.info`` field.
 
-        Args:
-            num: Number of configurations to select.
-            info_field: The key in atoms.info to use for the histogram.
-            inputs: Input configurations (defaults to self.global_desc).
-            **kwargs: Additional arguments passed to `wfl.select.flat_histogram.biased_select_conf`.
-                      Supported args: kT, bins, by_bin, replace, verbose.
+        Parameters
+        ----------
+        num : int
+            Number of configurations to select.
+        info_field : str
+            Key in ``atoms.info`` used to construct the histogram.
+        inputs : ConfigSet or None, optional
+            Input configurations. Defaults to ``self.global_desc``.
+        **kwargs : Any
+            Additional keyword arguments forwarded to
+            ``wfl.select.flat_histogram.biased_select_conf``.
 
-        Returns:
+        Returns
+        -------
+        ConfigSet
             Selected configurations.
         """
         self._ensure_descriptors_calculated()
@@ -281,14 +325,17 @@ class ConfigurationSelector:
         )
 
     def select_optimal_n(self, max_n: int = 1000) -> tuple[int, list[float]]:
-        """
-        Determines the optimal number of configurations using FPS and the Elbow method.
+        """Determine the optimal number of configurations using FPS and the elbow method.
 
-        Args:
-            max_n: Maximum number of configurations to check.
+        Parameters
+        ----------
+        max_n : int, default=1000
+            Maximum number of configurations to evaluate.
 
-        Returns:
-            Tuple containing the optimal number of configurations and the list of distances.
+        Returns
+        -------
+        tuple[int, list[float]]
+            Tuple of ``(n_optimal, distances)``.
         """
         self._ensure_descriptors_calculated()
         logger.info(f"Running FPS to find optimal N (max {max_n})...")
@@ -309,24 +356,39 @@ class ConfigurationSelector:
         return n_optimal, distances
 
     def get_descriptors_from_configset(self, confs: Any) -> np.ndarray:
-        """Helper to extract descriptors from a ConfigSet for passing to FPS"""
+        """Extract descriptor vectors from a ``ConfigSet`` for seeding FPS.
+
+        Parameters
+        ----------
+        confs : ConfigSet or Iterable of ase.Atoms
+            Configurations carrying ``self.desc_key`` in ``atoms.info``.
+
+        Returns
+        -------
+        np.ndarray
+            Stacked descriptor matrix.
+        """
         descs = [at.info[self.desc_key] for at in confs if self.desc_key in at.info]
         return np.array(descs)
 
     def select_final(
         self, n_optimal: int, info_field: str, **kwargs
     ) -> tuple[Any, Any, Any]:
-        """
-        Performs the final selection using a mix of CUR, Histogram, and FPS methods.
+        """Perform final selection combining CUR, histogram, and FPS sampling.
 
-        Args:
-            n_optimal: Total number of configurations to select.
-            info_field: Info field for histogram selection.
-            **kwargs: Additional arguments passed to underlying selection methods.
-                      Separated into `cur_kwargs` and `hist_kwargs`.
+        Parameters
+        ----------
+        n_optimal : int
+            Total number of configurations to select.
+        info_field : str
+            ``atoms.info`` field used for flat-histogram selection.
+        **kwargs : Any
+            Additional keyword arguments routed into CUR or histogram selection.
 
-        Returns:
-            Tuple of selected configurations (cur_selected, hist_selected, fps_selected).
+        Returns
+        -------
+        tuple
+            Tuple of ``(cur_selected, hist_selected, fps_selected)``.
         """
         self._ensure_descriptors_calculated()
         logger.info(f"Performing final selection for N={n_optimal}...")
@@ -389,6 +451,15 @@ class ConfigurationSelector:
         return cur_selected, hist_selected, fps_selected
 
     def plot_elbow(self, distances, n_optimal):
+        """Save an FPS distance elbow plot marking ``n_optimal``.
+
+        Parameters
+        ----------
+        distances : Sequence of float
+            FPS minimum-distance curve.
+        n_optimal : int
+            Selected optimal sample count highlighted with a vertical marker.
+        """
         plt.figure(figsize=(6, 4))
         plt.plot(range(1, len(distances) + 1), distances, label="FPS Distance")
         plt.axvline(
@@ -409,25 +480,31 @@ class ConfigurationSelector:
         info_field: str | None = None,
         **kwargs,
     ) -> tuple[Any, Any, Any]:
-        """
-        Orchestrates the selection.
-        If n_optimal is provided, skips stage 1 unless descriptors are needed.
-        Requires calculate_global_descriptors to have been called.
+        """Orchestrate two-stage configuration selection.
 
-        Args:
-            n_optimal: Optimal number of configurations (optional).
-            n_max: Maximum number of configurations for optimal N search.
-            info_field: Info field for histogram selection (required).
-            **kwargs: Additional arguments passed to `select_final`.
+        If ``n_optimal`` is provided, skips the FPS elbow search. Requires
+        ``calculate_global_descriptors`` to have been called beforehand.
 
-        Returns:
-            Tuple of selected configurations.
+        Parameters
+        ----------
+        n_optimal : int or None, optional
+            Optimal number of configurations to select.
+        n_max : int, default=1000
+            Maximum number of configurations for the elbow search.
+        info_field : str or None, optional
+            ``atoms.info`` field required for histogram selection.
+        **kwargs : Any
+            Additional keyword arguments forwarded to ``select_final``.
+
+        Returns
+        -------
+        tuple
+            Tuple of ``(cur_selected, hist_selected, fps_selected)``.
         """
         self._ensure_descriptors_calculated()
 
         if n_optimal is None:
             n_optimal, _distances = self.select_optimal_n(max_n=n_max)
-            # self.plot_elbow(distances, n_optimal)
 
         if info_field is None:
             raise ValueError(

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mlipflow"
 description = "Code for generating Machine Learning Interatomic Potentials (MLIPs) using wfl, supporting GAP and MACE models. It facilitates active learning workflows with automated structure generation and VASP/QE calculations."
-version = "0.4.0"
+version = "0.6.0"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Vespertili0" }]
@@ -23,9 +23,10 @@ classifiers = [
     "Operating System :: Unix",
     "Operating System :: MacOS",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
     "wfl @ git+https://github.com/libAtoms/workflow",
+    "torch<=2.15.0",
     "mace-torch",
     "quippy-ase",
     "torch-dftd",
@@ -36,12 +37,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7.4.0", "pytest-cov>=3.0.0", "ruff>=0.0.285"]
 docs = [
-    "mkdocs-material>=9.4.0",
-    "mkdocstrings[python]>=0.22.0",
-    "mkdocs-gen-files>=0.5.0",
-    "mkdocs-literate-nav>=0.6.0",
-    "pillow>=10.0.0",
-    "cairosvg>=2.7.1"
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.25",
 ]
 
 [tool.setuptools]

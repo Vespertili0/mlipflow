@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 
@@ -13,14 +14,19 @@ except ImportError:
 
 from ase.md.logger import MDLogger
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
+
+try:
+    from ase.md.velocitydistribution import thermalize_momenta
+except ImportError:
+    thermalize_momenta = None
+
+from ase.parallel import DummyMPI
 from ase.units import fs
 from wfl.autoparallelize import autoparallelize, autoparallelize_docstring
 from wfl.generate.utils import save_config_type
 from wfl.utils.misc import atoms_to_list
 from wfl.utils.parallel import construct_calculator_picklesafe
 from wfl.utils.save_calc_results import at_copy_save_calc_results
-
-# from wfl.generate.md.utils import _get_temperature
 
 
 def _sample_autopara_wrappable(
@@ -44,14 +50,13 @@ def _sample_autopara_wrappable(
     rng=None,
     _autopara_per_item_info=None,
 ):
-    """
-    Runs an NVT MD trajectory.
+    """Run an NVT MD trajectory.
 
     Parameters
     ----------
-    integrator: "Langevin" or "Bussi"
-        - Langevin: Good for sampling diversity (stochastic friction).
-        - Bussi: Good for dynamical properties (velocity rescaling).
+    integrator : {"Langevin", "Bussi"}, default="Langevin"
+        - ``"Langevin"``: suitable for sampling diversity (stochastic friction).
+        - ``"Bussi"``: suitable for dynamical properties (velocity rescaling).
     """
 
     return _sample_autopara_wrappable_kwargs(
@@ -121,13 +126,25 @@ def _sample_autopara_wrappable_single(
 
     if temperature_use is not None:
         assert rng is not None
-        MaxwellBoltzmannDistribution(
-            at,
-            temperature_K=temperature_use[0]["T_i"],
-            force_temp=True,
-            communicator=None,
-            rng=rng,
-        )
+        if thermalize_momenta is not None:
+            thermalize_momenta(
+                at,
+                temperature_K=temperature_use[0]["T_i"],
+                exact_temperature=True,
+                comm=DummyMPI(),
+                rng=rng,
+            )
+        else:
+            mb_kwargs: dict = {
+                "temperature_K": temperature_use[0]["T_i"],
+                "force_temp": True,
+                "rng": rng,
+            }
+            if "comm" in inspect.signature(MaxwellBoltzmannDistribution).parameters:
+                mb_kwargs["comm"] = DummyMPI()
+            else:
+                mb_kwargs["communicator"] = None
+            MaxwellBoltzmannDistribution(at, **mb_kwargs)
         Stationary(at, preserve_temperature=True)
 
     # 3. set up integrator parameters
@@ -188,7 +205,7 @@ def _sample_autopara_wrappable_single(
         cur_step += 1
 
     for stage_i, (stage_kwargs, run_kwargs) in enumerate(
-        zip(all_stage_kwargs, all_run_kwargs)
+        zip(all_stage_kwargs, all_run_kwargs, strict=False)
     ):
         if verbose:
             sys.stdout.write(
@@ -296,6 +313,56 @@ def _sample_autopara_wrappable_kwargs(atoms, calculator, steps, dt, **kwargs):
 
 
 def md(*args, **kwargs):
+    """Run autoparallelised NVT molecular dynamics trajectories using Langevin or Bussi thermostats.
+
+    Other Parameters
+    ----------------
+    inputs : ConfigSet or list of ase.Atoms
+        Input configurations to propagate.
+    outputs : OutputSpec
+        Output specification receiving the sampled MD trajectories.
+    calculator : Calculator or tuple
+        ASE calculator or pickle-safe ``(cls, args, kwargs)`` recipe.
+    steps : int
+        Total number of MD integration steps per trajectory.
+    dt : float
+        Integration timestep in femtoseconds.
+    integrator : {"Langevin", "Bussi"}, default="Langevin"
+        Thermostat integrator to use.
+    temperature : float or Sequence or dict, optional
+        Constant temperature (K), temperature ramp, or list of stage dicts.
+    temperature_tau : float, default=100.0
+        Thermostat coupling time constant in femtoseconds.
+    traj_step_interval : int, default=1
+        Interval between stored trajectory frames.
+    skip_failures : bool, default=True
+        If ``True``, log and stop trajectories that raise exceptions (including aborts).
+    results_prefix : str, default="last_op__md_"
+        Prefix for saved calculator properties on trajectory frames.
+    verbose : bool, default=False
+        If ``True``, print stage progress to stdout.
+    update_config_type : {"append", "overwrite"} or bool, default="append"
+        Whether and how to append ``"MD"`` to ``atoms.info["config_type"]``.
+    traj_select_during_func : callable, optional
+        Predicate deciding whether each sampled frame is appended to the trajectory.
+    traj_select_after_func : callable or None, optional
+        Optional post-processing function selecting frames from the finished trajectory.
+    abort_check : AbortSimBase or None, optional
+        Optional abort criterion object (e.g. ``ForceCheck``).
+    logger_interval : int, default=0
+        Interval for ASE ``MDLogger`` output (``0`` disables logging).
+    logger_kwargs : dict or None, optional
+        Extra keyword arguments for ``MDLogger``.
+    rng : numpy.random.Generator or None, optional
+        Random number generator for reproducible velocity initialisation and dynamics.
+    autopara_info : AutoparaInfo or None, optional
+        Optional ``wfl`` autoparallelisation settings.
+
+    Returns
+    -------
+    ConfigSet
+        Generated MD trajectory configurations.
+    """
     default_autopara_info = {"num_inputs_per_python_subprocess": 10}
     return autoparallelize(
         _sample_autopara_wrappable,
@@ -311,7 +378,7 @@ autoparallelize_docstring(md, _sample_autopara_wrappable, "Atoms")
 def _get_temperature(temperature_use, temperature_tau, steps):
     if temperature_tau is None and (
         temperature_use is not None
-        and not isinstance(temperature_use, (float, int, np.floating, np.integer))
+        and not isinstance(temperature_use, float | int | np.floating | np.integer)
     ):
         raise RuntimeError(
             f"NVE (temperature_tau is None) can only accept temperature=float for initial T, got {type(temperature_use)}"
@@ -326,6 +393,8 @@ def _get_temperature(temperature_use, temperature_tau, steps):
             except TypeError:
                 # number into a list
                 temperature_use = [temperature_use]
+        else:
+            temperature_use = [temperature_use]
         if not isinstance(temperature_use[0], dict):
             # create a stage dict from a constant or ramp
             t_stage_data = temperature_use

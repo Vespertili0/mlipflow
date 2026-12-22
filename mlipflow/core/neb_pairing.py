@@ -10,27 +10,28 @@ from quippy.descriptors import Descriptor
 from wfl.configset import ConfigSet, OutputSpec
 from wfl.map import map as wfl_map
 
-from mlipflow.data import setup_logging
-
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
 class NEBPairFinder:
-    """Generates NEB pathways from a pool of structures using random or similarity-based selection.
+    """Generate NEB pathways from a pool of structures using random or similarity-based selection.
 
-    Attributes:
-        structures (list): List of ASE Atoms objects loaded from the input file.
+    Attributes
+    ----------
+    structures : list of ase.Atoms
+        List of ASE ``Atoms`` objects loaded from the input file.
     """
 
     def __init__(self, structures_file):
-        """Initialises with path to structure file and prints statistics.
+        """Initialise with a path to the structure file and log species statistics.
 
-        Args:
-            structures_file (str): Path to the XYZ file containing structures.
+        Parameters
+        ----------
+        structures_file : str
+            Path to the XYZ file containing structures.
         """
         self.structures = list(ConfigSet(structures_file))
 
@@ -44,16 +45,23 @@ class NEBPairFinder:
     def generate_pathway(
         self, initial_image: Atoms, final_image: Atoms, n_images=5, method="idpp"
     ):
-        """Generates a NEB pathway between two images.
+        """Generate an interpolated NEB pathway between two images.
 
-        Args:
-            initial_image (Atoms): Reactant structure.
-            final_image (Atoms): Product structure.
-            n_images (int): Number of intermediate images.
-            method (str): Interpolation method (e.g., 'idpp').
+        Parameters
+        ----------
+        initial_image : ase.Atoms
+            Reactant structure.
+        final_image : ase.Atoms
+            Product structure.
+        n_images : int, default=5
+            Number of intermediate images.
+        method : str, default="idpp"
+            ASE NEB interpolation method (e.g. ``"idpp"`` or ``"linear"``).
 
-        Returns:
-            list: List of Atoms objects representing the band.
+        Returns
+        -------
+        list of ase.Atoms
+            List of ``Atoms`` objects representing the NEB band.
         """
         # Create a list of images for the band
         images = [initial_image]
@@ -67,16 +75,23 @@ class NEBPairFinder:
         return images
 
     def generate_random(self, transition_string, n_pairings, n_images=5, method="idpp"):
-        """Generates random NEB pathways for a specified transition.
+        """Generate random NEB pathways for a specified transition.
 
-        Args:
-            transition_string (str): Transition label in format 'reactant -> product'.
-            n_pairings (int): Number of random pathways to generate.
-            n_images (int): Number of intermediate images per pathway.
-            method (str): Interpolation method.
+        Parameters
+        ----------
+        transition_string : str
+            Transition label in format ``"reactant -> product"``.
+        n_pairings : int
+            Number of random pathways to generate.
+        n_images : int, default=5
+            Number of intermediate images per pathway.
+        method : str, default="idpp"
+            Interpolation method forwarded to ``generate_pathway``.
 
-        Returns:
-            list: List of generated NEB pathways (lists of Atoms objects).
+        Returns
+        -------
+        list of list of ase.Atoms
+            List of generated NEB pathways.
         """
         ok, reason = self.has_species_pair(transition_string)
         if not ok:
@@ -130,18 +145,27 @@ class NEBPairFinder:
         n_images=5,
         method="idpp",
     ):
-        """Generates pathways based on highest structural similarity between pools.
+        """Generate pathways based on highest structural similarity between pools.
 
-        Args:
-            transition_string (str): Transition label in format 'reactant -> product'.
-            n_pathways (int): Number of top similarity pathways to generate.
-            descriptor_string (str): SOAP descriptor string for similarity calculation.
-            atom_slice (slice, optional): Slice to select atoms for descriptor calculation.
-            n_images (int): Number of intermediate images.
-            method (str): Interpolation method.
+        Parameters
+        ----------
+        transition_string : str
+            Transition label in format ``"reactant -> product"``.
+        n_pathways : int
+            Number of top-similarity pathways to generate.
+        descriptor_string : str
+            SOAP descriptor string for similarity calculation.
+        atom_slice : slice or None, optional
+            Slice selecting atoms for descriptor calculation.
+        n_images : int, default=5
+            Number of intermediate images per pathway.
+        method : str, default="idpp"
+            Interpolation method forwarded to ``generate_pathway``.
 
-        Returns:
-            list: List of generated NEB pathways.
+        Returns
+        -------
+        list of list of ase.Atoms
+            List of generated NEB pathways.
         """
         if atom_slice is None:
             atom_slice = slice(None)
@@ -204,16 +228,19 @@ class NEBPairFinder:
         """Check whether both species referenced in a transition string exist in the pool.
 
         Performs a lightweight label scan without allocating any descriptor arrays
-        or Atoms copies. Intended as a pre-flight guard before any pairing logic.
+        or ``Atoms`` copies. Intended as a pre-flight guard before any pairing logic.
 
-        Args:
-            transition_string (str): Reaction label in format 'reactant -> product'.
+        Parameters
+        ----------
+        transition_string : str
+            Reaction label in format ``"reactant -> product"``.
 
-        Returns:
-            tuple[bool, str]: A 2-tuple of:
-                - ``True, ""`` if both species labels are present in ``self.structures``.
-                - ``False, <reason>`` where ``<reason>`` is a human-readable message
-                  identifying which label is missing or why the string is malformed.
+        Returns
+        -------
+        tuple[bool, str]
+            A 2-tuple of ``(True, "")`` if both species labels are present in
+            ``self.structures``, or ``(False, reason)`` describing why the string
+            is malformed or which label is missing.
         """
         try:
             start_label, end_label = map(str.strip, transition_string.split("->"))
@@ -233,13 +260,17 @@ class NEBPairFinder:
         return True, ""
 
     def _get_pools_from_transition(self, transition_string):
-        """Extracts and validates reactant and product pools from a transition string.
+        """Extract and validate reactant and product pools from a transition string.
 
-        Args:
-            transition_string (str): Label in format 'reactant -> product'.
+        Parameters
+        ----------
+        transition_string : str
+            Label in format ``"reactant -> product"``.
 
-        Returns:
-            tuple: (start_pool, end_pool) lists of Atoms objects.
+        Returns
+        -------
+        tuple[list[ase.Atoms], list[ase.Atoms]]
+            Pair of ``(start_pool, end_pool)`` lists of ``Atoms`` objects.
         """
         try:
             start_label, end_label = map(str.strip, transition_string.split("->"))
@@ -266,16 +297,23 @@ class NEBPairFinder:
 
 
 def create_similarity_matrix(mols1, descriptor_string, atom_slice=None, mols2=None):
-    """Creates a similarity matrix between mols1 and mols2 (or mols1 itself) using given descriptor.
+    """Create a normalised dot-product similarity matrix using a SOAP descriptor.
 
-    Args:
-        mols1 (list): First list of Atoms objects.
-        descriptor_string (str): SOAP descriptor string.
-        atom_slice (slice, optional): Slice to select atoms for descriptor calculation.
-        mols2 (list, optional): Second list of Atoms objects. If None, computes self-similarity of mols1.
+    Parameters
+    ----------
+    mols1 : list of ase.Atoms
+        First list of ``Atoms`` objects.
+    descriptor_string : str
+        SOAP descriptor specification string for ``quippy``.
+    atom_slice : slice or None, optional
+        Slice selecting atoms for descriptor calculation.
+    mols2 : list of ase.Atoms or None, optional
+        Second list of ``Atoms`` objects. If ``None``, computes self-similarity of ``mols1``.
 
-    Returns:
-        np.ndarray: Calculated similarity matrix (normalised dot product).
+    Returns
+    -------
+    np.ndarray
+        Calculated similarity matrix (normalised dot product).
     """
     if atom_slice is None:
         atom_slice = slice(None)
@@ -307,26 +345,37 @@ def create_neb_pairs(
     descriptor_string: str | None = None,
     atom_slice: slice | None = None,
 ) -> list:
-    """
-    Generates NEB pathways for a set of reactions using either similarity or random pairing.
+    """Generate NEB pathways for a set of reactions using similarity or random pairing.
 
-    Args:
-        xyz_file (str): Path to the XYZ file containing reactant and product pools.
-        rxn_constraints_dict (dict): Dictionary mapping reaction strings (e.g. 'slab+ads -> slab_ads')
-                                     to constraint lists (e.g. [FixAtoms(indices=[...])]).
-        method (str, optional): Pairing method, either 'similarity' or 'random'. Defaults to 'similarity'.
-        n_pathways (int, optional): Number of pathways to generate per reaction. Defaults to 10.
-        n_images (int, optional): Number of intermediate images for NEB. Defaults to 9.
-        descriptor_string (str, optional): SOAP descriptor string, required if method is 'similarity'. Defaults to None.
-        atom_slice (slice, optional): Slice of atoms to use for descriptor calculation. Defaults to slice(None).
+    Parameters
+    ----------
+    xyz_file : str
+        Path to the XYZ file containing reactant and product pools.
+    rxn_constraints_dict : dict
+        Mapping from reaction strings (e.g. ``"slab+ads -> slab_ads"``) to lists
+        of ASE constraints (e.g. ``[FixAtoms(indices=[...])]``).
+    method : {"similarity", "random"}, default="similarity"
+        Pairing strategy to use.
+    n_pathways : int, default=10
+        Number of pathways to generate per reaction.
+    n_images : int, default=9
+        Number of intermediate NEB images per pathway.
+    descriptor_string : str or None, optional
+        SOAP descriptor string; required when ``method="similarity"``.
+    atom_slice : slice or None, optional
+        Slice of atoms used for descriptor calculation. Defaults to ``slice(None)``.
 
-    Returns:
-        list: A list where each element is the wfl_map output (list of ConfigSet) for that reaction,
-              containing the generated pathways with constraints applied.
+    Returns
+    -------
+    list
+        List of ``wfl_map`` outputs (one ``ConfigSet`` per reaction) containing the
+        generated pathways with constraints applied.
 
-    Raises:
-        ValueError: If method is not 'similarity' or 'random'.
-        ValueError: If method is 'similarity' but descriptor_string is missing.
+    Raises
+    ------
+    ValueError
+        If ``method`` is not ``"similarity"`` or ``"random"``, or if
+        ``method="similarity"`` and ``descriptor_string`` is ``None``.
     """
     if atom_slice is None:
         atom_slice = slice(None)

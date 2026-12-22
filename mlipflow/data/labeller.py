@@ -4,27 +4,38 @@ import logging
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
-from wfl.configset import ConfigSet, OutputSpec
-
-from mlipflow.data import setup_logging
+from wfl.configset import ConfigSet
 
 if TYPE_CHECKING:
     from ase import Atoms
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 
 class RefData(TypedDict):
+    """Precomputed Coulomb matrix sub-blocks and topology for one reference species.
+
+    Attributes
+    ----------
+    isomer_block : np.ndarray
+        Sub-block of the Coulomb matrix covering organic atoms.
+    reaction_block : np.ndarray
+        Cross sub-block between organic atoms and reacting hydrogen atoms.
+    topology : tuple
+        Bonding topology signature for the reference configuration.
+    """
+
     isomer_block: np.ndarray
     reaction_block: np.ndarray
     topology: tuple
 
 
 class GaussianCMLabeller:
-    """
-    Matches a configuration to a reference structure using partitioned
-    Coulomb Matrices and distance-based topologies.
+    """Match configurations to reference structures via partitioned Coulomb matrices.
+
+    Uses organic/hydrogen Coulomb sub-blocks and optional distance-based bonding
+    topologies to assign ``atoms.info[label_key]`` labels or flag novel
+    configurations as ``"unknown"``.
     """
 
     def __init__(
@@ -40,6 +51,36 @@ class GaussianCMLabeller:
         h2_cutoff: float = 1.0,
         label_key: str = "label",
     ):
+        """Initialise the ``GaussianCMLabeller``.
+
+        Parameters
+        ----------
+        references : dict of str to ase.Atoms
+            Mapping from species labels to reference ``Atoms`` structures.
+        idx_org : list, np.ndarray, or slice
+            Atom indices corresponding to the organic framework.
+        idx_h : list, np.ndarray, or slice
+            Atom indices corresponding to reacting hydrogen atoms.
+        sigma_isomer : float, default=50.0
+            Gaussian kernel width for the isomer Coulomb sub-block.
+        sigma_reaction : float, default=10.0
+            Gaussian kernel width for the reaction Coulomb sub-block.
+        threshold_isomer : float, default=0.90
+            Minimum Gaussian similarity for isomer matching.
+        threshold_reaction : float, default=0.85
+            Minimum Gaussian similarity for reaction matching.
+        bond_cutoff : float, default=1.45
+            C-H / X-H distance cutoff (A) for topology assignment.
+        h2_cutoff : float, default=1.0
+            H-H distance cutoff (A) used to detect ``H2_gas`` formation.
+        label_key : str, default="label"
+            ``atoms.info`` key read during fast-path matching.
+
+        Raises
+        ------
+        ValueError
+            If ``references`` is empty.
+        """
         self.bond_cutoff = bond_cutoff
         self.h2_cutoff = h2_cutoff
         self.threshold_isomer = threshold_isomer
@@ -61,11 +102,12 @@ class GaussianCMLabeller:
         # Precompute reference matrix blocks and topologies
         self.ref_blocks: dict[str, RefData] = {}
         for label, atoms in references.items():
-            cm = self._compute_full_cm(atoms)
+            dist_mat = self._get_distance_matrix(atoms)
+            numbers = atoms.get_atomic_numbers()
             self.ref_blocks[label] = {
-                "isomer_block": self._get_isomer_block(cm),
-                "reaction_block": self._get_reaction_block(cm),
-                "topology": self._get_topology(atoms),
+                "isomer_block": self._compute_isomer_block(numbers, dist_mat),
+                "reaction_block": self._compute_reaction_block(numbers, dist_mat),
+                "topology": self._get_topology(atoms, dist_mat=dist_mat),
             }
 
     def _get_indices(self, idx, size: int) -> np.ndarray:
@@ -73,10 +115,15 @@ class GaussianCMLabeller:
             return np.arange(*idx.indices(size))
         return np.array(idx)
 
-    def _get_topology(self, atoms: Atoms) -> tuple:
+    @staticmethod
+    def _get_distance_matrix(atoms: Atoms) -> np.ndarray:
         dist_mat = atoms.get_all_distances(mic=True)
-
         np.fill_diagonal(dist_mat, np.inf)
+        return dist_mat
+
+    def _get_topology(self, atoms: Atoms, dist_mat: np.ndarray | None = None) -> tuple:
+        if dist_mat is None:
+            dist_mat = self._get_distance_matrix(atoms)
 
         # Check for H2 formation
         if len(self.idx_h_arr) >= 2:
@@ -91,24 +138,32 @@ class GaussianCMLabeller:
 
         return tuple(sorted(set(bonded_org_global_indices)))
 
-    def _compute_full_cm(self, atoms: Atoms) -> np.ndarray:
-        numbers = atoms.get_atomic_numbers()
-        dist_mat = atoms.get_all_distances(mic=True)
+    def _compute_isomer_block(
+        self, numbers: np.ndarray, dist_mat: np.ndarray
+    ) -> np.ndarray:
+        """Compute the ``(n_org, n_org)`` Coulomb sub-block directly."""
+        z_org = numbers[self.idx_org_arr]
+        d_org = dist_mat[np.ix_(self.idx_org_arr, self.idx_org_arr)]
+        block = (z_org[:, np.newaxis] * z_org[np.newaxis, :]) / d_org
+        diag_vals = 0.5 * (z_org**2.4)
+        same_idx = self.idx_org_arr[:, np.newaxis] == self.idx_org_arr[np.newaxis, :]
+        if np.any(same_idx):
+            block = np.where(same_idx, diag_vals[:, np.newaxis], block)
+        return block
 
-        np.fill_diagonal(dist_mat, np.inf)
-        z_grid = numbers[:, np.newaxis] * numbers[np.newaxis, :]
-        cm = z_grid / dist_mat
-
-        diag_vals = 0.5 * (numbers**2.4)
-        np.fill_diagonal(cm, diag_vals)
-
-        return cm
-
-    def _get_isomer_block(self, cm: np.ndarray) -> np.ndarray:
-        return cm[np.ix_(self.idx_org_arr, self.idx_org_arr)]
-
-    def _get_reaction_block(self, cm: np.ndarray) -> np.ndarray:
-        return cm[np.ix_(self.idx_org_arr, self.idx_h_arr)]
+    def _compute_reaction_block(
+        self, numbers: np.ndarray, dist_mat: np.ndarray
+    ) -> np.ndarray:
+        """Compute the ``(n_org, n_h)`` Coulomb sub-block directly."""
+        z_org = numbers[self.idx_org_arr]
+        z_h = numbers[self.idx_h_arr]
+        d_rxn = dist_mat[np.ix_(self.idx_org_arr, self.idx_h_arr)]
+        block = (z_org[:, np.newaxis] * z_h[np.newaxis, :]) / d_rxn
+        same_idx = self.idx_org_arr[:, np.newaxis] == self.idx_h_arr[np.newaxis, :]
+        if np.any(same_idx):
+            diag_vals = 0.5 * (z_org[:, np.newaxis] ** 2.4)
+            block = np.where(same_idx, diag_vals, block)
+        return block
 
     def _gaussian_similarity(
         self, block1: np.ndarray, block2: np.ndarray, denom: float
@@ -129,9 +184,22 @@ class GaussianCMLabeller:
         return sim_iso, sim_rxn
 
     def match_config(self, atoms: Atoms) -> str:
-        cm_frame = self._compute_full_cm(atoms)
-        isomer_block = self._get_isomer_block(cm_frame)
-        reaction_block = self._get_reaction_block(cm_frame)
+        """Match a configuration using both isomer and reaction Coulomb sub-blocks.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms
+            Configuration to classify.
+
+        Returns
+        -------
+        str
+            Matched reference species label, or ``"unknown"`` if no threshold is met.
+        """
+        dist_mat = self._get_distance_matrix(atoms)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
+        reaction_block = self._compute_reaction_block(numbers, dist_mat)
 
         current_label = atoms.info.get(self.label_key)
 
@@ -164,7 +232,20 @@ class GaussianCMLabeller:
         return best_label
 
     def match_by_topology(self, atoms: Atoms) -> str:
-        frame_topology = self._get_topology(atoms)
+        """Match a configuration by bonding topology and isomer Coulomb similarity.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms
+            Configuration to classify.
+
+        Returns
+        -------
+        str
+            Matched reference species label, or ``"unknown"`` if unmatched or ``H2_gas``.
+        """
+        dist_mat = self._get_distance_matrix(atoms)
+        frame_topology = self._get_topology(atoms, dist_mat=dist_mat)
 
         if frame_topology == ("H2_gas",):
             return "unknown"
@@ -178,8 +259,8 @@ class GaussianCMLabeller:
         if not valid_refs:
             return "unknown"
 
-        cm_frame = self._compute_full_cm(atoms)
-        isomer_block = self._get_isomer_block(cm_frame)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
 
         current_label = atoms.info.get(self.label_key)
 
@@ -212,14 +293,31 @@ class GaussianCMLabeller:
     def evaluate_frame(
         self, atoms: Atoms, use_topology: bool = False
     ) -> dict[str, Any]:
-        cm_frame = self._compute_full_cm(atoms)
-        isomer_block = self._get_isomer_block(cm_frame)
+        """Compute similarities and normalised probabilities against all references.
+
+        Parameters
+        ----------
+        atoms : ase.Atoms
+            Configuration to evaluate.
+        use_topology : bool, default=False
+            If ``True``, filter candidate references by bonding topology and score
+            only the isomer sub-block.
+
+        Returns
+        -------
+        dict of str to Any
+            Dictionary with ``"similarities"``, ``"probabilities"``, and
+            (when ``use_topology=True``) ``"topology"``.
+        """
+        dist_mat = self._get_distance_matrix(atoms)
+        numbers = atoms.get_atomic_numbers()
+        isomer_block = self._compute_isomer_block(numbers, dist_mat)
 
         results = {"similarities": {}, "probabilities": {}}
         total_sim = 0.0
 
         if use_topology:
-            frame_topology = self._get_topology(atoms)
+            frame_topology = self._get_topology(atoms, dist_mat=dist_mat)
             results["topology"] = frame_topology
 
             for label, ref_data in self.ref_blocks.items():
@@ -235,7 +333,7 @@ class GaussianCMLabeller:
                 results["similarities"][label] = sim_iso
                 total_sim += sim_iso
         else:
-            reaction_block = self._get_reaction_block(cm_frame)
+            reaction_block = self._compute_reaction_block(numbers, dist_mat)
             for label in self.ref_blocks:
                 sim_iso, sim_rxn = self._get_similarity_to_ref(
                     isomer_block, reaction_block, label
@@ -256,46 +354,42 @@ def relabel_configs(
     label_key: str = "species",
     use_topology: bool = True,
     **kwargs: Any,
-) -> OutputSpec:
-    """
-    Relabels the configurations in a ConfigSet using GaussianCMLabeller.
+) -> tuple[list[Atoms], list[Atoms]]:
+    """Relabel configurations in a ``ConfigSet`` using ``GaussianCMLabeller``.
 
     Parameters
     ----------
     in_file : str
         Path to the input file containing configurations.
-    references : str
+    reference_configs : str
         Path to the reference configurations file.
-    label_key : str, default 'species'
-        The key in atoms.info to store the label.
-    use_topology : bool, default False
-        Whether to use topology-based matching instead of Gaussian-based matching.
-    **kwargs : dict
-        Additional arguments for GaussianCMLabeller.
-        - 'idx_org' : Union[list, np.ndarray, slice]
-            Indices of the organic molecule atoms.
-        - 'idx_h' : Union[list, np.ndarray, slice]
-            Indices of the reacting H-atoms.
-        - 'threshold_isomer' : float
-            Threshold for isomer matching.
-        - 'threshold_reaction' : float
-            Threshold for reaction matching.
+    label_key : str, default="species"
+        Key in ``atoms.info`` used to read reference labels and store assigned labels.
+    use_topology : bool, default=True
+        Whether to use topology-based matching instead of combined Gaussian matching.
+    **kwargs : Any
+        Additional keyword arguments forwarded to ``GaussianCMLabeller``:
+
+        - ``idx_org``: indices of the organic molecule atoms.
+        - ``idx_h``: indices of the reacting H atoms.
+        - ``threshold_isomer``: threshold for isomer matching.
+        - ``threshold_reaction``: threshold for reaction matching.
 
     Returns
     -------
-    Tuple[list[Atoms], list[Atoms]]
-        A tuple containing the known and unknown configurations.
+    tuple[list[ase.Atoms], list[ase.Atoms]]
+        Tuple of ``(known_configs, unknown_configs)``.
     """
     logger.info(f"Starting {label_key} label check...")
 
-    references = {at.info[label_key]: at for at in list(ConfigSet(reference_configs))}
+    references = {at.info[label_key]: at for at in ConfigSet(reference_configs)}
 
     known_configs = []
     unknown_configs = []
 
     labeller = GaussianCMLabeller(references, **kwargs)
 
-    for at in list(ConfigSet(in_file)):
+    for at in ConfigSet(in_file):
         if use_topology:
             new_label = labeller.match_by_topology(at)
         else:

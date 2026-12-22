@@ -4,7 +4,6 @@ import json
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-# from ase import units
 from ase.calculators.emt import EMT
 from ase.calculators.espresso import EspressoProfile
 from wfl.calculators.espresso import Espresso
@@ -16,51 +15,58 @@ from mlipflow.utils import prepare_remote, time_str_to_seconds
 
 # Base Strategy class for QChem method
 class QChemStrategy(ABC):
-    """
-    Abstract base class for Quantum Chemistry strategies.
+    """Abstract base class for Quantum Chemistry strategies.
 
-    Attributes:
-        qe_prefix (str): Prefix for QE calculations.
+    Attributes
+    ----------
+    qe_prefix : str
+        Prefix for Quantum ESPRESSO calculation properties.
     """
 
     def __init__(self) -> None:
-        """Initialise the QChemStrategy."""
+        """Initialise the ``QChemStrategy``."""
         self.qe_prefix = "DFT_"
 
     @abstractmethod
     def get_calculator(self, job_name: str) -> tuple:
-        """
-        Get the calculator object.
+        """Return the calculator configuration tuple.
 
-        Args:
-            job_name (str): Name of the job.
+        Parameters
+        ----------
+        job_name : str
+            Name of the job.
 
-        Returns:
-            tuple: (calculator_class, args, kwargs)
+        Returns
+        -------
+        tuple
+            Tuple of ``(calculator_class, args, kwargs)``.
         """
 
 
 # EMT strategy class for debugging
 class EMTCalc(QChemStrategy):
-    """
-    EMT strategy class for debugging and testing.
-    """
+    """EMT strategy class for debugging and testing."""
 
     def __init__(self) -> None:
-        """Initialise the EMTCalc strategy."""
+        """Initialise the ``EMTCalc`` strategy."""
         super().__init__()
         self.remote_info = None
 
     def get_calculator(self, job_name: str, **kwargs) -> tuple:
-        """
-        Get the EMT calculator.
+        """Return the EMT calculator configuration tuple.
 
-        Args:
-            job_name (str): Name of the job (unused).
-            **kwargs: Additional arguments to match QECalculator signature.
+        Parameters
+        ----------
+        job_name : str
+            Name of the job (unused).
+        **kwargs : Any
+            Additional keyword arguments forwarded to ``EMT`` to match the
+            ``QECalculator`` signature.
 
-        Returns:
-            tuple: (EMT class, None, dict with options)
+        Returns
+        -------
+        tuple
+            Tuple of ``(EMT, None, kwargs_dict)``.
         """
         _ = job_name
         emt_kwargs = {"fixed_cutoff": True, **kwargs}
@@ -69,22 +75,29 @@ class EMTCalc(QChemStrategy):
 
 # Quantum Espresso DFT-strategy class
 class QECalculator(QChemStrategy):
-    """
-    Quantum Espresso DFT-strategy class.
+    """Quantum ESPRESSO DFT-strategy class.
 
-    Attributes:
-        basic_params (str): Path to basic parameters JSON file.
-        pseudo_dir (str): Directory containing pseudopotentials.
-        pseudopotentials (dict): Map of element to pseudopotential file.
+    Attributes
+    ----------
+    basic_params : str
+        Path to the basic parameters JSON file.
+    pseudo_dir : str
+        Directory containing pseudopotential files.
+    pseudopotentials : dict
+        Mapping of element symbol to pseudopotential filename.
     """
 
     def __init__(self, basic_params: str, pseudopots: dict, pseudo_dir: str) -> None:
-        """
-        Initialise the QECalculator.
+        """Initialise the ``QECalculator``.
 
-        Args:
-            basic_params (str): Path to basic parameters JSON file.
-            pseudo_dir (str): Directory containing pseudopotentials.
+        Parameters
+        ----------
+        basic_params : str
+            Path to the basic parameters JSON file.
+        pseudopots : dict
+            Mapping of chemical element symbol to pseudopotential filename.
+        pseudo_dir : str
+            Directory containing pseudopotential files.
         """
         super().__init__()
         self.basic_params = basic_params
@@ -108,21 +121,31 @@ class QECalculator(QChemStrategy):
         spin: bool = False,
         num_inputs_per_queued_job: int = 2,
     ) -> tuple:
-        """
-        Get the Quantum Espresso calculator configuration.
+        """Return the Quantum ESPRESSO calculator configuration tuple.
 
-        Args:
-            job_name (str): Name of the job.
-            ecut_eV (int): Energy cutoff in eV. Defaults to 450.
-            kpts (tuple): K-points tuple. Defaults to (3,3,1).
-            calc_type (str): Type of calculation ('scf' or 'relax'). Defaults to 'scf'.
-            dipole (bool): Whether to include dipole correction. Defaults to False.
-            dftd3 (bool): Whether to include DFT-D3 correction. Defaults to False.
-            spin (bool): Whether to include spin polarization. Defaults to False.
-            num_inputs_per_queued_job (int): Number of inputs per queued job. Defaults to 2.
+        Parameters
+        ----------
+        job_name : str
+            Name of the job.
+        ecut_eV : int, default=450
+            Energy cutoff in eV.
+        kpts : tuple, default=(3, 3, 1)
+            Monkhorst-Pack k-point grid.
+        calc_type : str, default="scf"
+            Type of calculation (``"scf"`` or ``"relax"``).
+        dipole : bool, default=False
+            Whether to include dipole correction.
+        dftd3 : bool, default=False
+            Whether to include DFT-D3 dispersion correction.
+        spin : bool, default=False
+            Whether to include spin polarisation.
+        num_inputs_per_queued_job : int, default=2
+            Number of inputs per queued remote job.
 
-        Returns:
-            tuple: (Espresso class, [], dict with options)
+        Returns
+        -------
+        tuple
+            Tuple of ``(Espresso, [], kwargs_dict)``.
         """
         self.ecut_eV = ecut_eV
         self.kpts = kpts
@@ -212,15 +235,19 @@ class QECalculator(QChemStrategy):
         )
 
     def _prepare_params(self, level: str = "fine") -> dict:
-        """
-        Prepare input-file parameters for Quantum Espresso (QE) pw.x computation.
-        Hardcoded values for SSSP-efficiency pseudopotentials.
+        """Prepare input-file parameters for Quantum ESPRESSO ``pw.x``.
 
-        Args:
-            level (str): Level of precision, 'fine' or 'normal'. Defaults to 'fine'.
+        Uses hardcoded values for SSSP-efficiency pseudopotentials.
 
-        Returns:
-            dict: Dictionary of QE parameters.
+        Parameters
+        ----------
+        level : str, default="fine"
+            Precision level (``"fine"`` or ``"normal"``).
+
+        Returns
+        -------
+        dict
+            Dictionary of Quantum ESPRESSO input parameters.
         """
         # ecut_Ry = self.ecut_eV * units.eV / units.Ry
 
@@ -253,65 +280,3 @@ class QECalculator(QChemStrategy):
         qe_params["electrons"].update({"conv_thr": conv_thr})
 
         return qe_params
-
-
-# VASP DFT-strategy class
-# class VASPCalculator(QChemStrategy):
-#    def __init__(self) -> None:
-#        super().__init__()
-#
-#    def get_calculator(self, job_name, encut: int = 450, kpts: tuple = (3,3,1), calc_type: str = 'scf'):
-#        """
-#        """
-#        # prepare remote settings
-#        assert calc_type in ['scf', 'opt'], f'Unknown calculation type: {calc_type}'
-#        remote_settings = {
-#            'scf': {
-#                'max_time': '01:25:00',
-#                'n_cores': 32,
-#                'num_inputs_per_queued_job': 3,
-#                'job_name': job_name,
-#                'sys_name': 'local_qe',
-#                'pre_cmds': ['module load vasp6/6.3.0'],
-#                'input_files': [],
-#                'env_vars': [
-#                    'ASE_VASP_COMMAND="run vasp_std"',
-#                    'VASP_PP_PATH=./'
-#                    ]
-#            },
-#            'opt': {
-#                'max_time': '06:25:00',
-#                'n_cores': 32,
-#                'num_inputs_per_queued_job': 1,
-#                'job_name': job_name,
-#                'sys_name': 'local_qe'
-#            },
-#        }
-#        self.remote_info=prepare_remote(**remote_settings[calc_type])
-#
-#        # prepare calculator
-#        calculator = (Vasp, [], {
-#            "calculator_exec": "srun vasp_std",
-#            "encut": encut,
-#            "kpts": kpts,
-#            "ibrion": 2,
-#            "xc": "PBE",
-#            "nsw": 0,
-#            "ediff": 1e-06,   # stopping-criterion for ELM 1e-06 default
-#            "ediffg": -0.05,  # stopping-criterion for IOM (all forces smaller 0.05 eV/Å)
-#            "ispin": 1,
-#            "ismear": 1,
-#            "sigma": 0.05,    # smearing in eV
-#            "lreal": "Auto",
-#            # "potim": 0.5,   # step for ionic-motion (for MD in fs) — commented out
-#            "lwave": False,
-#            "lcharg": False,
-#            "isym": 0,
-#            "ivdw": 12,
-#            "algo": "Fast",
-#            "prec": "Normal",
-#            "nelm": 80,
-#            "txt": "vasp.out",
-#            }
-#        )
-#        return calculator
