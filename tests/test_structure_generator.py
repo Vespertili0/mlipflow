@@ -50,8 +50,8 @@ def test_mdgen_uq_threshold_aborts_rattled_ood_early(tmp_path):
         model_paths=str(model_path), device="cpu", default_dtype="float32"
     )
 
-    train_frames = all_frames[:6]
-    val_frames = [at.copy() for at in all_frames[6:10]]
+    train_frames = all_frames[:8]
+    val_frames = [at.copy() for at in all_frames[8:]]
     rng = np.random.default_rng(19)
     for at in val_frames:
         at_c = at.copy()

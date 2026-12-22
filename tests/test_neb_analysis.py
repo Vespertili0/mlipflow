@@ -437,8 +437,8 @@ def test_neb_analysis_real_mace_llpr_roundtrip(tmp_path):
     ref_mace = MACECalculator(
         model_paths=str(model_path), device="cpu", default_dtype="float32"
     )
-    train_frames = all_frames[:5]
-    val_frames = [at.copy() for at in all_frames[5:8]]
+    train_frames = all_frames[:8]
+    val_frames = [at.copy() for at in all_frames[8:]]
     rng = np.random.default_rng(17)
     for at in val_frames:
         ac = at.copy()
