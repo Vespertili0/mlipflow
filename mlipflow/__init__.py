@@ -5,4 +5,4 @@ from .data.io import setup_logging
 
 setup_logging()
 
-__version__ = "0.4.0"
+__version__ = "0.6.0"

@@ -211,9 +211,7 @@ class PerElementLLPR:
 
         if exclude_fixed and atoms.constraints:
             fixed_mask = get_fixed_atom_mask(atoms)
-            active_idx = idx[~fixed_mask[idx]]
-            if len(active_idx) > 0:
-                return active_idx
+            return idx[~fixed_mask[idx]]
         return idx
 
     def _extract_descriptors(
@@ -678,7 +676,8 @@ class PerElementLLPR:
         for z in np.unique(numbers):
             mask = numbers == z
             q_z = q_atom_by_z.get(int(z), q_atom)
-            cal_scores[mask] = q_z * raw_scores[mask]
+            raw_z = raw_scores[mask]
+            cal_scores[mask] = np.where(np.isinf(raw_z), raw_z, q_z * raw_z)
         return cal_scores
 
     def score_atoms(
@@ -714,17 +713,33 @@ class PerElementLLPR:
         atom_scores : np.ndarray of shape (len(atoms),)
             Per-atom LLPR score (``0.0`` on inactive/fixed atoms; ``inf`` on unseen Z).
         struct_score : float
-            Worst active-atom score (calibrated in eV/A if ``calibrated=True``).
+            Worst active-atom score (calibrated in eV/A if ``calibrated=True``),
+            or ``0.0`` when no active atoms remain.
+
+        Raises
+        ------
+        RuntimeError
+            If called before ``fit()``.
+        KeyError
+            If ``calibrated=True`` and ``delta`` is not available.
         """
+        if not self.cholesky_factors:
+            raise RuntimeError(
+                "PerElementLLPR must be fitted via fit() before scoring."
+            )
+
         idx = self._get_active_indices(atoms, atom_indices, exclude_fixed)
+        full_scores = np.zeros(len(atoms), dtype=np.float64)
+        cal = self.get_calibration(delta) if calibrated else None
+
+        if len(idx) == 0:
+            return full_scores, 0.0
+
         desc = self._extract_descriptors(atoms, mace_calc)[idx]
         numbers = atoms.get_atomic_numbers()[idx]
-
         raw_active = self._score_feature_array(desc, numbers)
-        full_scores = np.zeros(len(atoms), dtype=np.float64)
 
-        if calibrated:
-            cal = self.get_calibration(delta)
+        if cal is not None:
             cal_active = self._apply_atom_calibration(
                 raw_active,
                 numbers,
@@ -923,7 +938,8 @@ class PerElementLLPR:
         RuntimeError
             If called before ``fit()``.
         ValueError
-            If ``val_configs`` is empty or any ``delta`` is outside ``(0, 1)``.
+            If ``val_configs`` is empty, any ``delta`` is outside ``(0, 1)``, or
+            ``val_configs`` contains elements absent from the fitted Gram matrices.
         KeyError
             If ``ref_forces_key`` is missing on a validation configuration.
         """
@@ -974,6 +990,13 @@ class PerElementLLPR:
         all_atom_errs = np.concatenate(cached_atom_errs)
         all_nums = np.concatenate(cached_nums)
         unique_z = np.unique(all_nums)
+        unseen_z = sorted(int(z) for z in unique_z if int(z) not in self.gram_matrices)
+        if unseen_z:
+            fitted_z = sorted(int(z) for z in self.gram_matrices)
+            raise ValueError(
+                f"val_configs contains element(s) absent from fitted Gram matrices: "
+                f"{unseen_z} (fitted elements: {fitted_z})."
+            )
         struct_max_errs = np.asarray(struct_max_errs_list, dtype=np.float64)
         all_descs_t = torch.as_tensor(
             np.concatenate(cached_descs, axis=0),

@@ -788,10 +788,20 @@ def assess_n_select(state: EnsembleState) -> EnsembleState:
         calc=split_kwargs.get("calc", "opt"),
     )
 
+    test_out: list[str]
+    if Path(test_file).exists() and Path(test_file).stat().st_size == 0:
+        logger.warning(
+            "DFT test split %s is empty; omitting from outfile so existing held-out data is reused.",
+            test_file,
+        )
+        test_out = []
+    else:
+        test_out = [test_file]
+
     return {
         **state,
         "configs": [train_file],
-        "outfile": [test_file],
+        "outfile": test_out,
         "step_counter": step_counter + 1,
     }
 
