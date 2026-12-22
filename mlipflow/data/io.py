@@ -89,16 +89,19 @@ def setup_logging(
         if file_handler is not None:
             pkg_logger.addHandler(file_handler)
 
-    has_stream_handler = any(
-        getattr(h, "_mlipflow_stream_handler", False) for h in pkg_logger.handlers
-    )
+    existing_stream_handlers = [
+        h for h in pkg_logger.handlers if getattr(h, "_mlipflow_stream_handler", False)
+    ]
     root_has_stream = any(
         isinstance(h, logging.StreamHandler)
         and not isinstance(h, logging.FileHandler)
         and type(h).__name__ != "LogCaptureHandler"
         for h in logging.getLogger().handlers
     )
-    if not has_stream_handler and not root_has_stream:
+    if existing_stream_handlers:
+        for handler in existing_stream_handlers:
+            handler.setLevel(console_level)
+    elif not root_has_stream:
         stream_handler = logging.StreamHandler(sys.stdout)
         stream_handler.setLevel(console_level)
         stream_handler.setFormatter(formatter)

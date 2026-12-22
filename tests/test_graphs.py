@@ -587,7 +587,7 @@ def test_execute_mlip_training_block_skips_calibration_on_missing_model(tmp_path
     os.chdir(tmp_path)
     try:
         result = execute_mlip_training_block().invoke(state)
-        assert "model_file" not in result
+        assert result["model_file"] is None
         assert "uq_file" not in result
         assert "converged" not in result
         assert route_mlip_training({"ensemble_state": result}) == "loop"

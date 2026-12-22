@@ -840,7 +840,7 @@ def select_by_uncertainty(
                 raw = llpr._score_feature_array(desc, nums)
                 cal_atom = llpr._apply_atom_calibration(raw, nums, q_atom, q_atom_by_z)
                 full_atom_uq[active_idx] = cal_atom
-                struct_uq = q_struct * float(np.max(cal_atom))
+                struct_uq = llpr._scale_struct_score(float(np.max(cal_atom)), q_struct)
                 descs_list.append(desc)
                 nums_list.append(nums)
             if math.isnan(struct_uq):

@@ -211,9 +211,7 @@ class PerElementLLPR:
 
         if exclude_fixed and atoms.constraints:
             fixed_mask = get_fixed_atom_mask(atoms)
-            active_idx = idx[~fixed_mask[idx]]
-            if len(active_idx) > 0:
-                return active_idx
+            return idx[~fixed_mask[idx]]
         return idx
 
     def _extract_descriptors(
@@ -292,6 +290,8 @@ class PerElementLLPR:
         self.atom_counts = {}
         self.cholesky_factors = {}
         self.feature_dim = None
+        self.calibrations = {}
+        self.element_metrics = {}
 
         n_configs = 0
         for at in _iter_configs(train_configs):
@@ -507,12 +507,14 @@ class PerElementLLPR:
                         raw_max = float(
                             torch.sqrt(torch.clamp(quad, min=0.0)).max().item()
                         )
-                        cal_max = q_atom_by_z.get(z_int, q_atom) * raw_max
+                        cal_max = self._scale_struct_score(
+                            raw_max, q_atom_by_z.get(z_int, q_atom)
+                        )
                         if cal_max > max_cal:
                             max_cal = cal_max
                 if has_unseen:
                     return float("inf")
-                return q_struct * max_cal
+                return self._scale_struct_score(max_cal, q_struct)
 
             if initial_scores is not None:
                 scores = [float(s) for s in initial_scores]
@@ -551,16 +553,21 @@ class PerElementLLPR:
                             if torch.isnan(seg).any():
                                 has_nan[i] = True
                             else:
-                                val = q_z * float(
+                                raw_max_seg = float(
                                     torch.sqrt(torch.clamp(seg, min=0.0)).max().item()
                                 )
+                                val = self._scale_struct_score(raw_max_seg, q_z)
                                 if val > raw_elem_max[i]:
                                     raw_elem_max[i] = val
 
                 scores = [
                     float("nan")
                     if has_nan[i]
-                    else (float("inf") if has_inf[i] else q_struct * raw_elem_max[i])
+                    else (
+                        float("inf")
+                        if has_inf[i]
+                        else self._scale_struct_score(raw_elem_max[i], q_struct)
+                    )
                     for i in range(n_candidates)
                 ]
 
@@ -667,6 +674,15 @@ class PerElementLLPR:
             return selected
 
     @staticmethod
+    def _scale_struct_score(max_atom_score: float, q_struct: float) -> float:
+        """Scale a non-negative score by a multiplier, preserving ``NaN`` and ``inf``."""
+        if math.isnan(max_atom_score) or math.isnan(q_struct):
+            return float("nan")
+        if math.isinf(max_atom_score) or math.isinf(q_struct):
+            return float("inf")
+        return float(q_struct) * float(max_atom_score)
+
+    @staticmethod
     def _apply_atom_calibration(
         raw_scores: np.ndarray,
         numbers: np.ndarray,
@@ -678,7 +694,13 @@ class PerElementLLPR:
         for z in np.unique(numbers):
             mask = numbers == z
             q_z = q_atom_by_z.get(int(z), q_atom)
-            cal_scores[mask] = q_z * raw_scores[mask]
+            raw_z = raw_scores[mask]
+            if math.isinf(q_z):
+                cal_scores[mask] = np.where(np.isnan(raw_z), np.nan, np.inf)
+            else:
+                with np.errstate(invalid="ignore"):
+                    scaled = q_z * raw_z
+                cal_scores[mask] = np.where(np.isinf(raw_z), raw_z, scaled)
         return cal_scores
 
     def score_atoms(
@@ -714,17 +736,33 @@ class PerElementLLPR:
         atom_scores : np.ndarray of shape (len(atoms),)
             Per-atom LLPR score (``0.0`` on inactive/fixed atoms; ``inf`` on unseen Z).
         struct_score : float
-            Worst active-atom score (calibrated in eV/A if ``calibrated=True``).
+            Worst active-atom score (calibrated in eV/A if ``calibrated=True``),
+            or ``0.0`` when no active atoms remain.
+
+        Raises
+        ------
+        RuntimeError
+            If called before ``fit()``.
+        KeyError
+            If ``calibrated=True`` and ``delta`` is not available.
         """
+        if not self.cholesky_factors:
+            raise RuntimeError(
+                "PerElementLLPR must be fitted via fit() before scoring."
+            )
+
         idx = self._get_active_indices(atoms, atom_indices, exclude_fixed)
+        full_scores = np.zeros(len(atoms), dtype=np.float64)
+        cal = self.get_calibration(delta) if calibrated else None
+
+        if len(idx) == 0:
+            return full_scores, 0.0
+
         desc = self._extract_descriptors(atoms, mace_calc)[idx]
         numbers = atoms.get_atomic_numbers()[idx]
-
         raw_active = self._score_feature_array(desc, numbers)
-        full_scores = np.zeros(len(atoms), dtype=np.float64)
 
-        if calibrated:
-            cal = self.get_calibration(delta)
+        if cal is not None:
             cal_active = self._apply_atom_calibration(
                 raw_active,
                 numbers,
@@ -732,7 +770,9 @@ class PerElementLLPR:
                 q_atom_by_z=cal["q_atom_by_z"],
             )
             full_scores[idx] = cal_active
-            struct_score = float(cal["q_struct"]) * float(np.max(cal_active))
+            struct_score = self._scale_struct_score(
+                float(np.max(cal_active)), float(cal["q_struct"])
+            )
             return full_scores, struct_score
 
         full_scores[idx] = raw_active
@@ -810,7 +850,9 @@ class PerElementLLPR:
                     q_atom_by_z=cal["q_atom_by_z"],
                 )
                 full_scores[idx] = cal_active
-                struct_score = float(cal["q_struct"]) * float(np.max(cal_active))
+                struct_score = self._scale_struct_score(
+                    float(np.max(cal_active)), float(cal["q_struct"])
+                )
             else:
                 struct_score = 0.0
             results[delta_f] = (full_scores, struct_score)
@@ -869,8 +911,14 @@ class PerElementLLPR:
     def _conformal_quantile(ratios: np.ndarray, delta: float) -> float:
         """Compute finite-sample split-conformal quantile at miscoverage ``delta``."""
         n = len(ratios)
-        level = min(1.0, math.ceil((n + 1) * (1.0 - delta)) / n)
-        return float(np.quantile(ratios, level, method="higher"))
+        if n == 0:
+            return float("inf")
+        rank = math.ceil((n + 1) * (1.0 - delta))
+        if rank > n:
+            return float("inf")
+        if rank <= 0:
+            return float(np.min(ratios))
+        return float(np.partition(ratios, rank - 1)[rank - 1])
 
     def calibrate(
         self,
@@ -923,7 +971,8 @@ class PerElementLLPR:
         RuntimeError
             If called before ``fit()``.
         ValueError
-            If ``val_configs`` is empty or any ``delta`` is outside ``(0, 1)``.
+            If ``val_configs`` is empty, any ``delta`` is outside ``(0, 1)``, or
+            ``val_configs`` contains elements absent from the fitted Gram matrices.
         KeyError
             If ``ref_forces_key`` is missing on a validation configuration.
         """
@@ -974,6 +1023,13 @@ class PerElementLLPR:
         all_atom_errs = np.concatenate(cached_atom_errs)
         all_nums = np.concatenate(cached_nums)
         unique_z = np.unique(all_nums)
+        unseen_z = sorted(int(z) for z in unique_z if int(z) not in self.gram_matrices)
+        if unseen_z:
+            fitted_z = sorted(int(z) for z in self.gram_matrices)
+            raise ValueError(
+                f"val_configs contains element(s) absent from fitted Gram matrices: "
+                f"{unseen_z} (fitted elements: {fitted_z})."
+            )
         struct_max_errs = np.asarray(struct_max_errs_list, dtype=np.float64)
         all_descs_t = torch.as_tensor(
             np.concatenate(cached_descs, axis=0),
@@ -1069,7 +1125,10 @@ class PerElementLLPR:
 
             struct_ratios = struct_max_errs / (pre_struct_max + self.eps)
             q_struct = self._conformal_quantile(struct_ratios, delta)
-            val_struct_bounds = q_struct * pre_struct_max
+            val_struct_bounds = np.array(
+                [self._scale_struct_score(float(m), q_struct) for m in pre_struct_max],
+                dtype=np.float64,
+            )
 
             atom_cov = float(np.mean(all_atom_errs <= val_atom_bounds))
             struct_cov = float(np.mean(struct_max_errs <= val_struct_bounds))

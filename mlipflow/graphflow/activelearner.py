@@ -161,15 +161,23 @@ def train_new_mlip_model(state: ActiveLearningFlow) -> ActiveLearningFlow:
     """
     ensemble_state = _propagate_iteration(state)
 
-    # Accumulate training configs without duplicates
+    # Accumulate training configs without duplicates or empty files
     new_training_data = list(state.get("training_data", []))
     for path in _as_path_list(state["ensemble_state"].get("configs")):
+        if Path(path).exists() and Path(path).stat().st_size == 0:
+            logger.warning("Skipping empty training split file: %s", path)
+            continue
         if path not in new_training_data:
             new_training_data.append(path)
 
-    # Accumulate held-out dft_test paths without leaking into training_data
-    new_test_data = list(state.get("test_data", []))
+    # Accumulate held-out dft_test paths without empty files or leaking into training_data
+    new_test_data = _as_path_list(
+        state.get("test_data") or ensemble_state.get("last_test_configs")
+    )
     for path in _as_path_list(state["ensemble_state"].get("outfile")):
+        if Path(path).exists() and Path(path).stat().st_size == 0:
+            logger.warning("Skipping empty test split file: %s", path)
+            continue
         if path not in new_test_data and path not in new_training_data:
             new_test_data.append(path)
 

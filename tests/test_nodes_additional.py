@@ -465,12 +465,12 @@ def test_merge_configs_includes_unknown_configs_and_handles_empty(tmp_path):
 
 
 def test_run_mace_fit_requires_nonempty_model_file(tmp_path):
-    """Verify run_mace_fit only sets result['model_file'] when a non-empty model exists."""
+    """Verify run_mace_fit clears result['model_file'] to None unless a non-empty model exists."""
     model_path = tmp_path / "pot_v0.model"
     mock_strategy = MagicMock()
     mock_strategy.model_file = str(model_path)
 
-    # Missing model file after failed fit -> model_file must not be set
+    # Missing model file after failed fit -> model_file must be explicitly cleared
     state_missing = EnsembleState(
         configs=["train.xyz"],
         outfile=["test.xyz"],
@@ -478,16 +478,16 @@ def test_run_mace_fit_requires_nonempty_model_file(tmp_path):
         model_file="stale.model",
     )
     res_missing = run_mace_fit(state_missing)
-    assert "model_file" not in res_missing
+    assert res_missing["model_file"] is None
 
-    # Empty 0-byte model file -> model_file must not be set
+    # Empty 0-byte model file -> model_file must be explicitly cleared
     model_path.write_text("", encoding="utf-8")
     res_empty = run_mace_fit(
         EnsembleState(
             configs=["train.xyz"], outfile=["test.xyz"], mlip_strategy=mock_strategy
         )
     )
-    assert "model_file" not in res_empty
+    assert res_empty["model_file"] is None
 
     # Non-empty model file -> model_file is propagated
     model_path.write_text("trained weights", encoding="utf-8")
